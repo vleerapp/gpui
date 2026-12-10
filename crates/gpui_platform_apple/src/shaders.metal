@@ -81,9 +81,10 @@ vertex QuadFragmentInput quad_vertex(
     constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
-    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+    constant DepthParams *depth_params
+    [[buffer(GlobalInputIndex_DepthParams)]]) {
   Quad quad = quads[quad_id];
-  if (is_opaque_rectangle(quad)) {
+  if (depth_params->disable_opaque_quads == 0u && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;
@@ -94,7 +95,7 @@ vertex QuadFragmentInput quad_vertex(
       clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
-  device_position.z = quad_depth(quad_id, *depth_scale);
+  device_position.z = quad_depth(quad_id, depth_params->scale);
   float4 border_color = hsla_to_rgba(quad.border_color);
   bool simple = !is_shaped(quad) && quad.background.tag == 0u;
   PreparedBackground background = prepare_background(quad.background);
@@ -454,7 +455,8 @@ vertex OpaqueQuadFragmentInput opaque_quad_vertex(
     constant uint *quad_count [[buffer(QuadInputIndex_QuadCount)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
-    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+    constant DepthParams *depth_params
+    [[buffer(GlobalInputIndex_DepthParams)]]) {
   uint quad_id = *quad_count - 1u - instance_id;
   Quad quad = quads[quad_id];
   if (!is_opaque_rectangle(quad)) {
@@ -466,7 +468,7 @@ vertex OpaqueQuadFragmentInput opaque_quad_vertex(
       clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
-  device_position.z = quad_depth(quad_id, *depth_scale);
+  device_position.z = quad_depth(quad_id, depth_params->scale);
   return OpaqueQuadFragmentInput{device_position,
                                  hsla_to_rgba(quad.background.solid)};
 }
@@ -1351,4 +1353,86 @@ bool has_border(Edges_ScaledPixels border_widths) {
 
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
+}
+
+struct BlurFragmentInput {
+  float4 position [[position]];
+  float2 uv;
+  float4 clip_distance;
+};
+
+constexpr sampler blur_sampler(mag_filter::linear, min_filter::linear,
+                               address::clamp_to_edge);
+
+vertex BlurFragmentInput blur_fullscreen_vertex(uint vertex_id [[vertex_id]]) {
+  float2 uv = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+  return BlurFragmentInput{
+      float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv, float4(1.0)};
+}
+
+fragment float4 blur_downsample_fragment(
+    BlurFragmentInput input [[stage_in]],
+    constant BlurParams *params [[buffer(BlurInputIndex_Params)]],
+    texture2d<float> source [[texture(0)]]) {
+  if (params->downsample > 0.5) {
+    float2 texel = float2(params->texel[0], params->texel[1]);
+    float2 source_uv = (floor(input.position.xy) * 2.0 + 1.0) * texel;
+    return source.sample(blur_sampler, source_uv, level(0.0));
+  }
+  return source.sample(blur_sampler, input.uv, level(0.0));
+}
+
+fragment float4 blur_fragment(
+    BlurFragmentInput input [[stage_in]],
+    constant BlurParams *params [[buffer(BlurInputIndex_Params)]],
+    texture2d<float> source [[texture(0)]]) {
+  float2 texel = float2(params->texel[0], params->texel[1]);
+  float4 color = source.sample(blur_sampler, input.uv, level(0.0)) *
+                 params->center_weight;
+  uint pair_count = uint(params->pair_count);
+  for (uint pair = 0u; pair < pair_count; pair++) {
+    uint column = (pair & 1u) * 2u;
+    float2 offset = texel * params->taps[pair / 2u][column];
+    color += (source.sample(blur_sampler, input.uv - offset, level(0.0)) +
+              source.sample(blur_sampler, input.uv + offset, level(0.0))) *
+             params->taps[pair / 2u][column + 1u];
+  }
+  return color;
+}
+
+vertex BlurFragmentInput blur_composite_vertex(
+    uint vertex_id [[vertex_id]],
+    constant BlurParams *params [[buffer(BlurInputIndex_Params)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(BlurInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  float2 position =
+      unit_vertex * float2(params->bounds.size.width, params->bounds.size.height) +
+      float2(params->bounds.origin.x, params->bounds.origin.y);
+  Bounds_ScaledPixels mask = params->content_mask;
+  float4 clip_distance =
+      float4(position.x - mask.origin.x,
+             mask.origin.x + mask.size.width - position.x,
+             position.y - mask.origin.y,
+             mask.origin.y + mask.size.height - position.y);
+  return BlurFragmentInput{to_device_position_impl(position, viewport_size),
+                           unit_vertex, clip_distance};
+}
+
+fragment float4 blur_composite_fragment(
+    BlurFragmentInput input [[stage_in]],
+    constant BlurParams *params [[buffer(BlurInputIndex_Params)]],
+    texture2d<float> source [[texture(0)]]) {
+  if (any(input.clip_distance < float4(0.0))) {
+    return float4(0.0);
+  }
+  float2 texel = float2(params->texel[0], params->texel[1]);
+  float4 blurred =
+      source.sample(blur_sampler, input.position.xy * texel, level(0.0));
+  float coverage = 1.0;
+  if (params->clip_rounded > 0.5) {
+    coverage = saturate(
+        0.5 - quad_sdf(input.position.xy, params->bounds, params->corner_radii));
+  }
+  return blurred * (coverage * params->opacity);
 }

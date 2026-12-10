@@ -5,7 +5,8 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    uint disable_opaque_quads;
+    uint global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -520,7 +521,8 @@ struct QuadFragmentInput {
 
 // Opaque rectangles are drawn by the opaque pass instead of the quad pass.
 bool is_opaque_rectangle(Quad quad) {
-    return quad.background.tag == 0u
+    return disable_opaque_quads == 0u
+        && quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
         && !has_border(quad.border_widths);
@@ -1357,7 +1359,8 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);
-    output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
+    float3 coverage = input.color.a * alpha_corrected;
+    output.alpha = float4(coverage, max(coverage.r, max(coverage.g, coverage.b)));
     return output;
 }
 
@@ -1417,4 +1420,91 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
+}
+
+/*
+**
+**              Blur
+**
+*/
+
+cbuffer BlurParams: register(b2) {
+    Bounds blur_bounds;
+    Bounds blur_content_mask;
+    Corners blur_corner_radii;
+    float2 blur_texel;
+    float blur_center_weight;
+    float blur_opacity;
+    float blur_pair_count;
+    float blur_clip_rounded;
+    float blur_is_downsample;
+    float blur_padding;
+    float4 blur_taps[6];
+};
+
+struct BlurFragmentInput {
+    float4 position: SV_Position;
+    float2 uv: TEXCOORD0;
+    float4 clip_distance: TEXCOORD1;
+};
+
+BlurFragmentInput blur_fullscreen(uint vertex_id) {
+    float2 uv = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+    BlurFragmentInput output;
+    output.position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    output.uv = uv;
+    output.clip_distance = float4(1.0, 1.0, 1.0, 1.0);
+    return output;
+}
+
+BlurFragmentInput blur_downsample_vertex(uint vertex_id: SV_VertexID) {
+    return blur_fullscreen(vertex_id);
+}
+
+float4 blur_downsample_fragment(BlurFragmentInput input): SV_Target {
+    float2 uv = input.uv;
+    if (blur_is_downsample > 0.5) {
+        uv = (floor(input.position.xy) * 2.0 + 1.0) * blur_texel;
+    }
+    return t_sprite.SampleLevel(s_sprite, uv, 0.0);
+}
+
+BlurFragmentInput blur_vertex(uint vertex_id: SV_VertexID) {
+    return blur_fullscreen(vertex_id);
+}
+
+float4 blur_fragment(BlurFragmentInput input): SV_Target {
+    float4 color = t_sprite.SampleLevel(s_sprite, input.uv, 0.0) * blur_center_weight;
+    uint pair_count = uint(blur_pair_count);
+    [loop]
+    for (uint pair = 0u; pair < pair_count; pair++) {
+        float4 row = blur_taps[pair / 2u];
+        float2 tap = (pair & 1u) == 1u ? row.zw : row.xy;
+        float2 offset = blur_texel * tap.x;
+        color += (t_sprite.SampleLevel(s_sprite, input.uv - offset, 0.0)
+            + t_sprite.SampleLevel(s_sprite, input.uv + offset, 0.0)) * tap.y;
+    }
+    return color;
+}
+
+BlurFragmentInput blur_composite_vertex(uint vertex_id: SV_VertexID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 position = unit_vertex * blur_bounds.size + blur_bounds.origin;
+    BlurFragmentInput output;
+    output.position = to_device_position_impl(position);
+    output.uv = unit_vertex;
+    output.clip_distance = distance_from_clip_rect_impl(position, blur_content_mask);
+    return output;
+}
+
+float4 blur_composite_fragment(BlurFragmentInput input): SV_Target {
+    if (any(input.clip_distance < 0.0)) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float4 blurred = t_sprite.SampleLevel(s_sprite, input.position.xy * blur_texel, 0.0);
+    float coverage = 1.0;
+    if (blur_clip_rounded > 0.5) {
+        coverage = saturate(0.5 - quad_sdf(input.position.xy, blur_bounds, blur_corner_radii));
+    }
+    return blurred * (coverage * blur_opacity);
 }

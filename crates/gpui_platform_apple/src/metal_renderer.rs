@@ -2,8 +2,9 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BlurParams, Bounds, ContentMask, DevicePixels, FilterKind, FilterRequirements,
+    PaintFilter, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size,
+    blur_level_size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -26,8 +27,8 @@ use objc2_metal::{
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLResourceOptions, MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -140,6 +141,10 @@ pub struct MetalRenderer {
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    blur_downsample_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    blur_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    blur_composite_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    filter_targets: Option<FilterTargets>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -363,6 +368,31 @@ impl MetalRenderer {
             false,
         )?;
 
+        let blur_downsample_pipeline_state = build_blur_pipeline_state(
+            &device,
+            &library,
+            "blur_downsample",
+            "blur_fullscreen_vertex",
+            "blur_downsample_fragment",
+            false,
+        )?;
+        let blur_pipeline_state = build_blur_pipeline_state(
+            &device,
+            &library,
+            "blur",
+            "blur_fullscreen_vertex",
+            "blur_fragment",
+            false,
+        )?;
+        let blur_composite_pipeline_state = build_blur_pipeline_state(
+            &device,
+            &library,
+            "blur_composite",
+            "blur_composite_vertex",
+            "blur_composite_fragment",
+            true,
+        )?;
+
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
@@ -407,6 +437,10 @@ impl MetalRenderer {
             depth_write_state,
             depth_test_state,
             depth_texture: None,
+            blur_downsample_pipeline_state,
+            blur_pipeline_state,
+            blur_composite_pipeline_state,
+            filter_targets: None,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -718,36 +752,38 @@ impl MetalRenderer {
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
 
-        let command_encoder = new_command_encoder_for_texture(
+        let filter_targets = self.take_filter_targets(scene, viewport_size)?;
+        let clear_color = MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha,
+        };
+        let target_texture = |group_depth: usize| {
+            filter_targets
+                .as_ref()
+                .and_then(|targets| targets.target(group_depth))
+                .unwrap_or(texture)
+        };
+        let mut filter_groups = Vec::new();
+        let mut group_depth = 0;
+        let depth_params = DepthParams {
+            scale: quad_depth_scale(scene.quads.len()),
+            disable_opaque_quads: !scene.filters.is_empty() as u32,
+        };
+
+        let mut command_encoder = self.new_main_encoder(
             &command_buffer,
-            texture,
+            target_texture(0),
             &depth_texture,
             viewport_size,
-            MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            },
+            Some(clear_color),
+            &depth_params,
         )?;
-        let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
+        if scene.filters.is_empty() {
+            self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
         }
-
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -757,7 +793,7 @@ impl MetalRenderer {
             let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
                 (0.0, 1.0)
             } else {
-                let depth = quad_depth(quad_cursor, depth_scale) as f64;
+                let depth = quad_depth(quad_cursor, depth_params.scale) as f64;
                 (depth, depth)
             };
             command_encoder.setViewport(MTLViewport {
@@ -822,12 +858,305 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                PrimitiveBatch::Filter(index) => {
+                    let filter = &scene.filters[index];
+                    command_encoder.endEncoding();
+                    let mut load = None;
+                    let targets = filter_targets.as_ref().context("filter targets missing")?;
+                    let blurred = match filter.kind {
+                        FilterKind::Backdrop => targets.target(group_depth),
+                        FilterKind::Start => {
+                            let isolated = group_depth < targets.groups.len();
+                            filter_groups.push(isolated);
+                            if isolated {
+                                group_depth += 1;
+                                load = Some(MTLClearColor {
+                                    red: 0.,
+                                    green: 0.,
+                                    blue: 0.,
+                                    alpha: 0.,
+                                });
+                            }
+                            None
+                        }
+                        FilterKind::End => {
+                            if filter_groups.pop() == Some(true) {
+                                let source = targets.target(group_depth);
+                                group_depth -= 1;
+                                source
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(source) = blurred {
+                        self.blur(
+                            &command_buffer,
+                            targets,
+                            filter,
+                            source,
+                            target_texture(group_depth),
+                            viewport_size,
+                        )?;
+                    }
+                    command_encoder = self.new_main_encoder(
+                        &command_buffer,
+                        target_texture(group_depth),
+                        &depth_texture,
+                        viewport_size,
+                        load,
+                        &depth_params,
+                    )?;
+                    command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                }
             }
         }
 
         command_encoder.endEncoding();
 
+        if let Some(scene_texture) = filter_targets
+            .as_ref()
+            .and_then(|targets| targets.scene.as_deref())
+        {
+            self.blur_pass(
+                &command_buffer,
+                &self.blur_downsample_pipeline_state,
+                scene_texture,
+                texture,
+                &BlurParams::default(),
+                viewport_size,
+                MTLLoadAction::DontCare,
+                None,
+                3,
+            )?;
+        }
+        self.filter_targets = filter_targets;
+
         Ok(command_buffer)
+    }
+
+    fn new_main_encoder(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        depth_texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        clear_color: Option<MTLClearColor>,
+        depth_params: &DepthParams,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+        let command_encoder = new_command_encoder_for_texture(
+            command_buffer,
+            target,
+            depth_texture,
+            viewport_size,
+            clear_color,
+        )?;
+        // SAFETY: Metal copies both values, which match every vertex shader's
+        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthParams` arguments.
+        unsafe {
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&viewport_size).cast(),
+                mem::size_of_val(&viewport_size),
+                GlobalInputIndex::ViewportSize as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(depth_params).cast(),
+                mem::size_of_val(depth_params),
+                GlobalInputIndex::DepthParams as usize,
+            );
+        }
+        Ok(command_encoder)
+    }
+
+    /// Takes the filter targets for a frame, allocating them if the scene needs others than
+    /// the previous one did.
+    fn take_filter_targets(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<Option<FilterTargets>> {
+        let previous = self.filter_targets.take();
+        if scene.filters.is_empty() {
+            return Ok(None);
+        }
+        let mut requirements = scene.filter_requirements();
+        if let Some(targets) = &previous {
+            requirements.blur_levels |= targets.requirements.blur_levels;
+        }
+        if let Some(targets) = previous
+            && targets.size == size
+            && targets.requirements.scene_texture == requirements.scene_texture
+            && targets.requirements.group_count >= requirements.group_count
+            && targets.requirements.blur_levels == requirements.blur_levels
+        {
+            return Ok(Some(targets));
+        }
+
+        let create = |size: Size<DevicePixels>| {
+            let descriptor = MTLTextureDescriptor::new();
+            // SAFETY: The size is at most that of the render target, which the device supports.
+            unsafe {
+                descriptor.setWidth(size.width.0 as usize);
+                descriptor.setHeight(size.height.0 as usize);
+            }
+            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            descriptor.setStorageMode(MTLStorageMode::Private);
+            self.device
+                .newTextureWithDescriptor(&descriptor)
+                .context("allocating blur texture")
+        };
+        Ok(Some(FilterTargets {
+            size,
+            requirements,
+            scene: requirements
+                .scene_texture
+                .then(|| create(size))
+                .transpose()?,
+            groups: (0..requirements.group_count)
+                .map(|_| create(size))
+                .collect::<Result<_>>()?,
+            levels: (1..=requirements.level_count())
+                .map(|level| {
+                    let size = blur_level_size(size, level);
+                    let is_blurred = requirements.blur_levels & (1 << (level - 1)) != 0;
+                    Ok((create(size)?, is_blurred.then(|| create(size)).transpose()?))
+                })
+                .collect::<Result<_>>()?,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blur_pass(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
+        source: &ProtocolObject<dyn MTLTexture>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        params: &BlurParams,
+        viewport_size: Size<DevicePixels>,
+        load_action: MTLLoadAction,
+        scissor: Option<[u32; 4]>,
+        vertex_count: usize,
+    ) -> Result<()> {
+        let descriptor = MTLRenderPassDescriptor::new();
+        // SAFETY: Index zero is within the render pass's color attachment array.
+        let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        color_attachment.setTexture(Some(target));
+        color_attachment.setStoreAction(MTLStoreAction::Store);
+        color_attachment.setLoadAction(load_action);
+        color_attachment.setClearColor(MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha: 0.,
+        });
+        let encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&descriptor)
+            .context("creating blur command encoder")?;
+        encoder.setRenderPipelineState(pipeline);
+        if let Some([x, y, width, height]) = scissor {
+            encoder.setScissorRect(MTLScissorRect {
+                x: x as usize,
+                y: y as usize,
+                width: width as usize,
+                height: height as usize,
+            });
+        }
+        // SAFETY: Metal copies the values, which match the blur shaders' arguments, and
+        // retains the texture. The vertex shaders generate their vertices.
+        unsafe {
+            let params_bytes = ptr::NonNull::from(params).cast();
+            let viewport_bytes = ptr::NonNull::from(&viewport_size).cast();
+            encoder.setVertexBytes_length_atIndex(
+                params_bytes,
+                mem::size_of_val(params),
+                BlurInputIndex::Params as usize,
+            );
+            encoder.setVertexBytes_length_atIndex(
+                viewport_bytes,
+                mem::size_of_val(&viewport_size),
+                BlurInputIndex::ViewportSize as usize,
+            );
+            encoder.setFragmentBytes_length_atIndex(
+                params_bytes,
+                mem::size_of_val(params),
+                BlurInputIndex::Params as usize,
+            );
+            encoder.setFragmentBytes_length_atIndex(
+                viewport_bytes,
+                mem::size_of_val(&viewport_size),
+                BlurInputIndex::ViewportSize as usize,
+            );
+            encoder.setFragmentTexture_atIndex(Some(source), 0);
+            encoder.drawPrimitives_vertexStart_vertexCount(
+                if vertex_count == 4 {
+                    MTLPrimitiveType::TriangleStrip
+                } else {
+                    MTLPrimitiveType::Triangle
+                },
+                0,
+                vertex_count,
+            );
+        }
+        encoder.endEncoding();
+        Ok(())
+    }
+
+    fn blur(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        targets: &FilterTargets,
+        filter: &PaintFilter,
+        source: &ProtocolObject<dyn MTLTexture>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+    ) -> Result<()> {
+        let Some(plan) = filter.blur_plan(targets.size) else {
+            return Ok(());
+        };
+        let Some((ping, Some(pong))) = targets.levels.get(plan.downsample.len() - 1) else {
+            return Ok(());
+        };
+        let mut downsampled = source;
+        for (pass, (level, _)) in plan.downsample.iter().zip(&targets.levels) {
+            self.blur_pass(
+                command_buffer,
+                &self.blur_downsample_pipeline_state,
+                downsampled,
+                level,
+                &pass.params,
+                viewport_size,
+                MTLLoadAction::Clear,
+                Some(pass.scissor),
+                3,
+            )?;
+            downsampled = level;
+        }
+        for (pass, source, target) in [(plan.horizontal, ping, pong), (plan.vertical, pong, ping)] {
+            self.blur_pass(
+                command_buffer,
+                &self.blur_pipeline_state,
+                source,
+                target,
+                &pass.params,
+                viewport_size,
+                MTLLoadAction::Clear,
+                Some(pass.scissor),
+                3,
+            )?;
+        }
+        self.blur_pass(
+            command_buffer,
+            &self.blur_composite_pipeline_state,
+            ping,
+            target,
+            &plan.composite,
+            viewport_size,
+            MTLLoadAction::Load,
+            None,
+            4,
+        )
     }
 
     fn depth_texture_matching(
@@ -1290,7 +1619,7 @@ fn new_command_encoder_for_texture(
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
-    clear_color: MTLClearColor,
+    clear_color: Option<MTLClearColor>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1301,8 +1630,13 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    match clear_color {
+        Some(clear_color) => {
+            color_attachment.setLoadAction(MTLLoadAction::Clear);
+            color_attachment.setClearColor(clear_color);
+        }
+        None => color_attachment.setLoadAction(MTLLoadAction::Load),
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
@@ -1388,6 +1722,39 @@ fn build_pipeline_state(
     color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .with_context(|| format!("creating {label} render pipeline"))
+}
+
+fn build_blur_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    blending: bool,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let vertex_fn = library
+        .newFunctionWithName(&NSString::from_str(vertex_fn_name))
+        .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
+    let fragment_fn = library
+        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
+        .with_context(|| format!("locating fragment function {fragment_fn_name}"))?;
+
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(label)));
+    descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
+    descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    color_attachment.setBlendingEnabled(blending);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::One);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
 
     device
         .newRenderPipelineStateWithDescriptor_error(&descriptor)
@@ -1596,7 +1963,42 @@ impl InstanceBufferWriter {
 #[repr(C)]
 enum GlobalInputIndex {
     ViewportSize = 0,
-    DepthScale = 1,
+    DepthParams = 1,
+}
+
+#[repr(C)]
+struct DepthParams {
+    scale: f32,
+    disable_opaque_quads: u32,
+}
+
+#[repr(C)]
+enum BlurInputIndex {
+    Params = 0,
+    ViewportSize = 1,
+}
+
+struct FilterTargets {
+    size: Size<DevicePixels>,
+    requirements: FilterRequirements,
+    scene: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    groups: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// The ping texture of each blur level, starting at half resolution, and the pong
+    /// texture of those that blurs run in.
+    levels: Vec<(
+        Retained<ProtocolObject<dyn MTLTexture>>,
+        Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    )>,
+}
+
+impl FilterTargets {
+    /// The texture drawn into at the given group nesting depth, or `None` for the frame.
+    fn target(&self, group_depth: usize) -> Option<&ProtocolObject<dyn MTLTexture>> {
+        match group_depth.checked_sub(1) {
+            Some(group) => self.groups.get(group).map(|texture| &**texture),
+            None => self.scene.as_deref(),
+        }
+    }
 }
 
 #[repr(C)]

@@ -736,6 +736,10 @@ impl PageTree {
 
 impl BoundsTree {
     /// Clears all bounds from the tree.
+    pub fn max_order(&self) -> u32 {
+        self.max_leaf.as_ref().map_or(0, |(_, key)| key.ordering())
+    }
+
     pub fn clear(&mut self) {
         for tier in &mut self.tiers {
             tier.clear();

@@ -84,7 +84,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    disable_opaque_quads: u32,
 }
 
 struct GammaParams {
@@ -553,7 +553,8 @@ fn quad_depth(quad_id: u32) -> f32 {
 
 // Opaque rectangles are drawn by the opaque pass instead of the quad pass.
 fn is_opaque_rectangle(quad: Quad) -> bool {
-    return quad.background.tag == 0u
+    return globals.disable_opaque_quads == 0u
+        && quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
         && !has_border(quad.border_widths);
@@ -1504,4 +1505,85 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
         1.0);
 
     return ycbcr_to_RGB * y_cb_cr;
+}
+
+// --- blur --- //
+
+struct BlurParams {
+    bounds: Bounds,
+    content_mask: Bounds,
+    corner_radii: Corners,
+    texel: vec2<f32>,
+    center_weight: f32,
+    opacity: f32,
+    pair_count: f32,
+    clip_rounded: f32,
+    downsample: f32,
+    padding: f32,
+    taps: array<vec4<f32>, 6>,
+}
+
+@group(1) @binding(0) var<uniform> blur_locals: BlurParams;
+@group(1) @binding(1) var t_blur: texture_2d<f32>;
+@group(1) @binding(2) var s_blur: sampler;
+
+struct BlurVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) clip_distances: vec4<f32>,
+}
+
+@vertex
+fn vs_blur_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
+    let uv = vec2<f32>(f32((vertex_id << 1u) & 2u), f32(vertex_id & 2u));
+    var out = BlurVarying();
+    out.position = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    out.uv = uv;
+    out.clip_distances = vec4<f32>(1.0);
+    return out;
+}
+
+@fragment
+fn fs_blur_downsample(input: BlurVarying) -> @location(0) vec4<f32> {
+    if (blur_locals.downsample > 0.5) {
+        let source_uv = (floor(input.position.xy) * 2.0 + 1.0) * blur_locals.texel;
+        return textureSampleLevel(t_blur, s_blur, source_uv, 0.0);
+    }
+    return textureSampleLevel(t_blur, s_blur, input.uv, 0.0);
+}
+
+@fragment
+fn fs_blur(input: BlurVarying) -> @location(0) vec4<f32> {
+    var color = textureSampleLevel(t_blur, s_blur, input.uv, 0.0) * blur_locals.center_weight;
+    let pair_count = u32(blur_locals.pair_count);
+    for (var pair = 0u; pair < pair_count; pair += 1u) {
+        let row = blur_locals.taps[pair / 2u];
+        let tap = select(row.xy, row.zw, (pair & 1u) == 1u);
+        let offset = blur_locals.texel * tap.x;
+        color += (textureSampleLevel(t_blur, s_blur, input.uv - offset, 0.0)
+            + textureSampleLevel(t_blur, s_blur, input.uv + offset, 0.0)) * tap.y;
+    }
+    return color;
+}
+
+@vertex
+fn vs_blur_composite(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let position = unit_vertex * blur_locals.bounds.size + blur_locals.bounds.origin;
+    var out = BlurVarying();
+    out.position = to_device_position_impl(position);
+    out.uv = unit_vertex;
+    out.clip_distances = distance_from_clip_rect_impl(position, blur_locals.content_mask);
+    return out;
+}
+
+@fragment
+fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+    let blurred = textureSampleLevel(t_blur, s_blur, input.position.xy * blur_locals.texel, 0.0);
+    let distance = quad_sdf(input.position.xy, blur_locals.bounds, blur_locals.corner_radii);
+    let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
+    return blurred * (coverage * blur_locals.opacity);
 }

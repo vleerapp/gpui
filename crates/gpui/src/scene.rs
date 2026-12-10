@@ -5,9 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels, Edges,
+    HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -16,6 +16,9 @@ use std::{
 
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
+
+/// How many content filter groups can be nested before deeper ones render without a filter.
+pub const MAX_FILTER_DEPTH: usize = 2;
 
 /// A boolean stored as a `u32` so that GPU-facing structs contain no
 /// compiler-inserted padding bytes, which would be undefined behavior to
@@ -48,6 +51,18 @@ struct Layer {
     has_native_view: bool,
 }
 
+impl Layer {
+    fn new() -> Self {
+        Self {
+            primitives: SmallVec::new(),
+            bounds: Bounds::default(),
+            max_kind: PrimitiveKind::Shadow,
+            max_shared_kind: PrimitiveKind::Filter,
+            has_native_view: false,
+        }
+    }
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -64,6 +79,8 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub filters: Vec<PaintFilter>,
+    order_base: DrawOrder,
     animations: Vec<SpriteAnimation>,
 }
 
@@ -83,6 +100,8 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.filters.clear();
+        self.order_base = 0;
         self.animations.clear();
     }
 
@@ -134,13 +153,7 @@ impl Scene {
 
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
-        self.layers.push_back(Layer {
-            primitives: SmallVec::new(),
-            bounds: Bounds::default(),
-            max_kind: PrimitiveKind::Shadow,
-            max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
-        });
+        self.layers.push_back(Layer::new());
         self.paint_operations.push(PaintOperation::StartLayer);
     }
 
@@ -162,9 +175,7 @@ impl Scene {
             self.insert_layer_around_native_views(layer);
             return;
         }
-        let order =
-            self.primitive_bounds
-                .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
+        let order = self.next_order(layer.bounds, layer.max_kind, layer.max_shared_kind);
         for index in layer.primitives.into_iter().flatten() {
             if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
                 let primitive = primitive.clone();
@@ -202,19 +213,52 @@ impl Scene {
         };
         let mut bounds = first.clipped_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
-        let mut max_shared_kind = PrimitiveKind::NativeView;
+        let mut max_shared_kind = PrimitiveKind::Filter;
         for primitive in &primitives {
             let kind = primitive.kind();
             bounds = bounds.join(&primitive.clipped_bounds());
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
-        let order = self
-            .primitive_bounds
-            .insert(bounds, max_kind, max_shared_kind);
+        let order = self.next_order(bounds, max_kind, max_shared_kind);
         for primitive in primitives {
             self.push_primitive(primitive, order);
         }
+    }
+
+    fn next_order(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> DrawOrder {
+        self.order_base + self.primitive_bounds.insert(bounds, kind, max_shared_kind)
+    }
+
+    /// A filter reads or redirects everything painted before it, so it sorts above all of it
+    /// and everything painted afterwards sorts above the filter.
+    fn insert_filter(&mut self, filter: PaintFilter) -> bool {
+        if filter.kind == FilterKind::Backdrop
+            && filter
+                .bounds
+                .intersect(&filter.content_mask.bounds)
+                .is_empty()
+        {
+            return false;
+        }
+        for index in 0..self.layers.len() {
+            let layer = std::mem::replace(&mut self.layers[index], Layer::new());
+            self.insert_layer(layer);
+        }
+        self.order_base += self.primitive_bounds.max_order() + 1;
+        self.primitive_bounds.clear();
+        self.filters.push(PaintFilter {
+            order: self.order_base,
+            ..filter
+        });
+        self.paint_operations
+            .push(PaintOperation::Primitive(Primitive::Filter(filter)));
+        true
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -223,6 +267,9 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+        if let Primitive::Filter(filter) = primitive {
+            return self.insert_filter(filter);
+        }
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -242,9 +289,7 @@ impl Scene {
                 _ => layer.primitives.push(index..index + 1),
             }
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            let order = self.next_order(clipped_bounds, kind, kind.max_shared_kind());
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
@@ -280,6 +325,7 @@ impl Scene {
                 order,
                 ..native_view
             }),
+            Primitive::Filter(filter) => self.filters.push(PaintFilter { order, ..filter }),
         }
     }
 
@@ -389,6 +435,8 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+            filters_start: 0,
+            filters_iter: self.filters.iter().peekable(),
         }
     }
 }
@@ -463,6 +511,7 @@ pub(crate) enum PrimitiveKind {
     PolychromeSprite,
     Surface,
     NativeView,
+    Filter,
 }
 
 impl PrimitiveKind {
@@ -500,6 +549,7 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+    Filter(PaintFilter),
 }
 
 #[expect(missing_docs)]
@@ -515,6 +565,7 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::Filter(_) => PrimitiveKind::Filter,
         }
     }
 
@@ -529,6 +580,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
+            Primitive::Filter(filter) => &filter.bounds,
         }
     }
 
@@ -557,6 +609,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+            Primitive::Filter(filter) => &filter.content_mask,
         }
     }
 }
@@ -587,6 +640,8 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+    filters_start: usize,
+    filters_iter: Peekable<slice::Iter<'a, PaintFilter>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -628,6 +683,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .peek()
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
+            ),
+            (
+                self.filters_iter.peek().map(|filter| filter.order),
+                PrimitiveKind::Filter,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -790,6 +849,12 @@ impl<'a> Iterator for BatchIterator<'a> {
                     native_views_start..native_views_end,
                 ))
             }
+            PrimitiveKind::Filter => {
+                let index = self.filters_start;
+                self.filters_iter.next();
+                self.filters_start = index + 1;
+                Some(PrimitiveBatch::Filter(index))
+            }
         }
     }
 }
@@ -823,6 +888,8 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
+    /// An index into [`Scene::filters`].
+    Filter(usize),
 }
 
 impl PrimitiveBatch {
@@ -856,6 +923,7 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
+            Self::Filter(index) => format!("filter {index}"),
         }
     }
 }
@@ -918,6 +986,256 @@ pub struct Shadow {
 impl From<Shadow> for Primitive {
     fn from(shadow: Shadow) -> Self {
         Primitive::Shadow(shadow)
+    }
+}
+
+/// What a [`PaintFilter`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterKind {
+    /// Blurs what was painted behind the bounds.
+    Backdrop,
+    /// Starts a group whose contents are blurred together.
+    Start,
+    /// Ends the group started by the matching [`FilterKind::Start`].
+    End,
+}
+
+/// A blur of the content behind an element, or one end of a blurred group.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintFilter {
+    pub order: DrawOrder,
+    pub kind: FilterKind,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub blur_radius: ScaledPixels,
+    pub opacity: f32,
+}
+
+impl From<PaintFilter> for Primitive {
+    fn from(filter: PaintFilter) -> Self {
+        Primitive::Filter(filter)
+    }
+}
+
+/// The uniforms of a blur pass, laid out identically for WGSL, Metal and HLSL.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct BlurParams {
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: Bounds<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    /// Downsample: the size of a source texel. Gaussian: the step between texels along the
+    /// blurred axis. Composite: the size of a target pixel in the blurred texture.
+    pub texel: [f32; 2],
+    pub center_weight: f32,
+    pub opacity: f32,
+    pub pair_count: f32,
+    pub clip_rounded: f32,
+    pub downsample: f32,
+    pub padding: f32,
+    /// Pairs of texel offset and weight, two to a row, each fetching two texels at once.
+    pub taps: [[f32; 4]; 6],
+}
+
+/// One pass of a blur, limited to `x`, `y`, `width` and `height` of its target.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct BlurPass {
+    pub scissor: [u32; 4],
+    pub params: BlurParams,
+}
+
+/// The passes that blur one [`PaintFilter`].
+#[derive(Clone, Debug)]
+pub struct BlurPlan {
+    /// Halves the resolution once per level, ending at the level the gaussian runs in.
+    pub downsample: SmallVec<[BlurPass; MAX_BLUR_LEVEL]>,
+    /// Blurs along x, within the last level.
+    pub horizontal: BlurPass,
+    /// Blurs along y, within the last level.
+    pub vertical: BlurPass,
+    /// Draws the blurred result into the full resolution target.
+    pub composite: BlurParams,
+}
+
+/// The offscreen textures that drawing a scene's filters needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilterRequirements {
+    /// Whether a backdrop filter reads the window's own contents.
+    pub scene_texture: bool,
+    /// How many full resolution group textures are in use at once.
+    pub group_count: usize,
+    /// The levels that blurs run in, with bit 0 standing for half resolution.
+    pub blur_levels: u32,
+}
+
+impl FilterRequirements {
+    /// How many times the largest blur halves the resolution.
+    pub fn level_count(&self) -> usize {
+        (u32::BITS - self.blur_levels.leading_zeros()) as usize
+    }
+}
+
+/// The most times a blur halves the resolution it runs in.
+pub const MAX_BLUR_LEVEL: usize = 8;
+
+const MAX_LEVEL_SIGMA: f32 = 8.0;
+const MAX_BLUR_RADIUS: f32 = MAX_LEVEL_SIGMA * (1 << MAX_BLUR_LEVEL) as f32;
+
+/// The size of the textures at a blur level, for a target of the given size.
+pub fn blur_level_size(viewport: Size<DevicePixels>, level: usize) -> Size<DevicePixels> {
+    viewport.map(|length| DevicePixels((length.0.max(1) as u32).div_ceil(1 << level) as i32))
+}
+
+fn blur_level(radius: f32) -> usize {
+    let mut level = 1;
+    while level < MAX_BLUR_LEVEL && radius > MAX_LEVEL_SIGMA * (1 << level) as f32 {
+        level += 1;
+    }
+    level
+}
+
+impl Scene {
+    /// What the renderer has to allocate to draw this scene's filters.
+    pub fn filter_requirements(&self) -> FilterRequirements {
+        let mut requirements = FilterRequirements::default();
+        let mut depth: usize = 0;
+        for filter in &self.filters {
+            match filter.kind {
+                FilterKind::Backdrop => requirements.scene_texture |= depth == 0,
+                FilterKind::Start => {
+                    depth += 1;
+                    requirements.group_count =
+                        requirements.group_count.max(depth.min(MAX_FILTER_DEPTH));
+                    continue;
+                }
+                FilterKind::End => {
+                    depth = depth.saturating_sub(1);
+                    if depth >= MAX_FILTER_DEPTH {
+                        continue;
+                    }
+                }
+            }
+            requirements.blur_levels |= 1 << (blur_level(filter.blur_radius.0) - 1);
+        }
+        requirements
+    }
+}
+
+impl PaintFilter {
+    /// Returns `None` when there is nothing to draw.
+    pub fn blur_plan(&self, viewport: Size<DevicePixels>) -> Option<BlurPlan> {
+        let radius = self.blur_radius.0.min(MAX_BLUR_RADIUS);
+        if radius <= 0.0 {
+            return None;
+        }
+        let is_backdrop = self.kind == FilterKind::Backdrop;
+        let extent = if is_backdrop {
+            self.bounds
+        } else {
+            self.bounds.dilate(ScaledPixels(3.0 * radius))
+        };
+        let visible = extent
+            .intersect(&self.content_mask.bounds)
+            .intersect(&Bounds {
+                origin: Point::default(),
+                size: viewport.map(|length| ScaledPixels(length.0 as f32)),
+            });
+        if visible.is_empty() {
+            return None;
+        }
+
+        let level = blur_level(radius);
+        let scale = (1 << level) as f32;
+        let size = blur_level_size(viewport, level);
+        let sigma = (radius / scale).min(MAX_LEVEL_SIGMA);
+        let reach = (3.0 * sigma).ceil() as u32;
+
+        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+        let left = ((visible.origin.x.0 / scale).floor() as u32).saturating_sub(1);
+        let top = ((visible.origin.y.0 / scale).floor() as u32).saturating_sub(1);
+        let right = ((visible.origin.x.0 + visible.size.width.0) / scale).ceil() as u32 + 1;
+        let bottom = ((visible.origin.y.0 + visible.size.height.0) / scale).ceil() as u32 + 1;
+        let region = |reach_x: u32, reach_y: u32, level_size: [u32; 2], zoom: u32| {
+            let left = (left.saturating_sub(reach_x) * zoom).min(level_size[0]);
+            let top = (top.saturating_sub(reach_y) * zoom).min(level_size[1]);
+            let right = ((right + reach_x) * zoom).min(level_size[0]);
+            let bottom = ((bottom + reach_y) * zoom).min(level_size[1]);
+            [left, top, right - left, bottom - top]
+        };
+
+        let downsample = (1..=level)
+            .map(|step| {
+                let target = blur_level_size(viewport, step);
+                let source = blur_level_size(viewport, step - 1);
+                BlurPass {
+                    scissor: region(
+                        reach,
+                        reach,
+                        [target.width.0 as u32, target.height.0 as u32],
+                        1 << (level - step),
+                    ),
+                    params: BlurParams {
+                        texel: [1.0 / source.width.0 as f32, 1.0 / source.height.0 as f32],
+                        downsample: 1.0,
+                        ..Default::default()
+                    },
+                }
+            })
+            .collect();
+
+        let mut gaussian = BlurParams::default();
+        let weight = |offset: u32| {
+            if offset > reach {
+                0.0
+            } else {
+                (-((offset * offset) as f32) / (2.0 * sigma * sigma)).exp()
+            }
+        };
+        let total = 1.0 + 2.0 * (1..=reach).map(weight).sum::<f32>();
+        let pair_count = reach.div_ceil(2);
+        for pair in 0..pair_count {
+            let near = pair * 2 + 1;
+            let (near_weight, far_weight) = (weight(near), weight(near + 1));
+            let combined = near_weight + far_weight;
+            let offset = near as f32 + far_weight / combined.max(f32::MIN_POSITIVE);
+            let row = &mut gaussian.taps[pair as usize / 2];
+            let column = (pair as usize % 2) * 2;
+            row[column] = offset;
+            row[column + 1] = combined / total;
+        }
+        gaussian.center_weight = 1.0 / total;
+        gaussian.pair_count = pair_count as f32;
+
+        Some(BlurPlan {
+            downsample,
+            horizontal: BlurPass {
+                scissor: region(0, reach, [width, height], 1),
+                params: BlurParams {
+                    texel: [1.0 / width as f32, 0.0],
+                    ..gaussian
+                },
+            },
+            vertical: BlurPass {
+                scissor: region(0, 0, [width, height], 1),
+                params: BlurParams {
+                    texel: [0.0, 1.0 / height as f32],
+                    ..gaussian
+                },
+            },
+            composite: BlurParams {
+                bounds: if is_backdrop { self.bounds } else { visible },
+                content_mask: self.content_mask.bounds,
+                corner_radii: self.corner_radii,
+                texel: [1.0 / (width as f32 * scale), 1.0 / (height as f32 * scale)],
+                opacity: self.opacity,
+                clip_rounded: if is_backdrop { 1.0 } else { 0.0 },
+                ..Default::default()
+            },
+        })
     }
 }
 
@@ -1471,5 +1789,102 @@ mod tests {
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+    }
+
+    fn filter(kind: FilterKind) -> PaintFilter {
+        PaintFilter {
+            order: 0,
+            kind,
+            bounds: square(0.),
+            content_mask: ContentMask { bounds: square(0.) },
+            corner_radii: Corners::default(),
+            blur_radius: ScaledPixels(4.),
+            opacity: 1.,
+        }
+    }
+
+    #[test]
+    fn a_filter_group_brackets_its_children_and_nothing_else() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(filter(FilterKind::Start));
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(filter(FilterKind::End));
+        scene.insert_primitive(quad(20.));
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "quads (1)",
+                "filter 0",
+                "quads (1)",
+                "filter 1",
+                "quads (1)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_filter_in_a_layer_splits_the_layer() {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(underline(0.));
+        scene.insert_primitive(filter(FilterKind::Backdrop));
+        scene.insert_primitive(quad(0.));
+        scene.pop_layer();
+        assert_eq!(
+            batch_labels(&mut scene),
+            ["underlines (1)", "filter 0", "quads (1)"]
+        );
+    }
+
+    #[test]
+    fn filters_only_require_the_textures_they_use() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(filter(FilterKind::Start));
+        scene.insert_primitive(filter(FilterKind::Backdrop));
+        scene.insert_primitive(filter(FilterKind::End));
+        assert_eq!(
+            scene.filter_requirements(),
+            FilterRequirements {
+                scene_texture: false,
+                group_count: 1,
+                blur_levels: 0b1,
+            }
+        );
+        scene.insert_primitive(filter(FilterKind::Backdrop));
+        assert!(scene.filter_requirements().scene_texture);
+    }
+
+    #[test]
+    fn larger_blurs_run_at_lower_resolutions_with_bounded_sampling() {
+        let viewport = size(DevicePixels(2001), DevicePixels(1001));
+        for (radius, level) in [(4., 1), (16., 1), (24., 2), (100., 4), (5000., 8)] {
+            let bounds = square(500.);
+            let plan = PaintFilter {
+                bounds,
+                content_mask: ContentMask { bounds },
+                blur_radius: ScaledPixels(radius),
+                ..filter(FilterKind::Backdrop)
+            }
+            .blur_plan(viewport)
+            .unwrap();
+            assert_eq!(plan.downsample.len(), level, "radius {radius}");
+            let params = plan.horizontal.params;
+            assert!(params.pair_count <= 12.);
+            let weights = params.taps.iter().map(|row| row[1] + row[3]).sum::<f32>();
+            assert!((params.center_weight + 2. * weights - 1.).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn replaying_a_filter_keeps_it_in_place() {
+        let mut previous = Scene::default();
+        previous.insert_primitive(quad(0.));
+        previous.insert_primitive(filter(FilterKind::Backdrop));
+        previous.insert_primitive(quad(0.));
+
+        let mut scene = Scene::default();
+        scene.replay(0..previous.len(), &previous);
+        assert_eq!(batch_labels(&mut scene), batch_labels(&mut previous));
     }
 }

@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, BlurParams, DevicePixels, FilterKind, FilterRequirements, GpuSpecs,
+    MonochromeSprite, PaintFilter, PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile,
+    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, Size, SubpixelSprite,
+    Underline, WindowBackgroundAppearance, blur_level_size, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -22,15 +23,19 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+            Direct3D::{
+                D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_BLEND_INV_SRC1_ALPHA, D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE,
+                D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_ALPHA,
+                D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
+                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
@@ -41,8 +46,9 @@ use windows::{
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
                 ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
                 ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -142,6 +148,39 @@ struct DirectXResources {
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+
+    filter_targets: Option<FilterTargets>,
+}
+
+struct FilterTarget {
+    texture: ID3D11Texture2D,
+    render_target_view: Option<ID3D11RenderTargetView>,
+    shader_resource_view: Option<ID3D11ShaderResourceView>,
+}
+
+struct FilterTargets {
+    requirements: FilterRequirements,
+    scene: Option<FilterTarget>,
+    groups: Vec<FilterTarget>,
+    /// The ping texture of each blur level, starting at half resolution, and the pong
+    /// texture of those that blurs run in.
+    levels: Vec<(FilterTarget, Option<FilterTarget>)>,
+}
+
+impl FilterTargets {
+    /// The texture drawn into at the given group nesting depth, or `None` for the frame.
+    fn target(&self, group_depth: usize) -> Option<&FilterTarget> {
+        match group_depth.checked_sub(1) {
+            Some(group) => self.groups.get(group),
+            None => self.scene.as_ref(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FilterGroups {
+    stack: Vec<bool>,
+    depth: usize,
 }
 
 struct DirectXRenderPipelines {
@@ -155,6 +194,19 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    subpixel_in_group_blend_state: ID3D11BlendState,
+    blur: BlurPipelines,
+}
+
+struct BlurPipelines {
+    downsample: (ID3D11VertexShader, ID3D11PixelShader),
+    gaussian: (ID3D11VertexShader, ID3D11PixelShader),
+    composite: (ID3D11VertexShader, ID3D11PixelShader),
+    opaque_blend_state: ID3D11BlendState,
+    composite_blend_state: ID3D11BlendState,
+    depth_stencil_state: ID3D11DepthStencilState,
+    rasterizer_state: ID3D11RasterizerState,
+    params_buffer: Option<ID3D11Buffer>,
 }
 
 struct DirectXGlobalElements {
@@ -321,7 +373,13 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(
+        &self,
+        render_target_view: &Option<ID3D11RenderTargetView>,
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+        disable_opaque_quads: bool,
+    ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -344,13 +402,13 @@ impl D3D11Renderer {
                 subpixel_enhanced_contrast,
                 is_bgr: is_bgr as u32,
                 depth_scale,
-                _pad: [0; 2],
+                disable_opaque_quads: disable_opaque_quads as u32,
+                _pad: 0,
             }],
         )?;
         unsafe {
             device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
+                render_target_view
                     .as_ref()
                     .context("missing render target view")?,
                 clear_color,
@@ -365,7 +423,7 @@ impl D3D11Renderer {
                 0,
             );
             device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
+                Some(slice::from_ref(render_target_view)),
                 resources.depth_stencil_view.as_ref(),
             );
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
@@ -484,7 +542,14 @@ impl D3D11Renderer {
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
+        self.ensure_filter_targets(scene)?;
+        let scene_view = self.target_view(0)?;
+        self.pre_draw(
+            &scene_view,
+            &clear_color,
+            depth_scale,
+            !scene.filters.is_empty(),
+        )?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -493,7 +558,7 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if !scene.quads.is_empty() && scene.filters.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
@@ -505,6 +570,7 @@ impl D3D11Renderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
+        let mut filter_groups = FilterGroups::default();
         for batch in scene.batches() {
             let _annotation = annotation
                 .as_ref()
@@ -538,7 +604,12 @@ impl D3D11Renderer {
                     self.draw_monochrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
+                    self.draw_subpixel_sprites(
+                        texture_id,
+                        range.start,
+                        range.len(),
+                        filter_groups.depth > 0,
+                    )
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
@@ -546,6 +617,9 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::Filter(index) => {
+                    self.draw_filter(&scene.filters[index], &mut filter_groups)
+                }
             }
             .with_context(|| {
                 format!(
@@ -562,7 +636,297 @@ impl D3D11Renderer {
                 )
             })?;
         }
+        self.present_filter_scene()?;
         self.discard_depth_buffer();
+        Ok(())
+    }
+
+    fn viewport_size(&self) -> Size<DevicePixels> {
+        Size {
+            width: DevicePixels(self.width as i32),
+            height: DevicePixels(self.height as i32),
+        }
+    }
+
+    fn ensure_filter_targets(&mut self, scene: &Scene) -> Result<()> {
+        let size = self.viewport_size();
+        let device = &self.devices.as_ref().context("devices missing")?.device;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if scene.filters.is_empty() {
+            resources.filter_targets = None;
+            return Ok(());
+        }
+        let mut requirements = scene.filter_requirements();
+        if let Some(targets) = &resources.filter_targets {
+            requirements.blur_levels |= targets.requirements.blur_levels;
+        }
+        if resources.filter_targets.as_ref().is_some_and(|targets| {
+            targets.requirements.scene_texture == requirements.scene_texture
+                && targets.requirements.group_count >= requirements.group_count
+                && targets.requirements.blur_levels == requirements.blur_levels
+        }) {
+            return Ok(());
+        }
+        resources.filter_targets = None;
+        let create = |size| FilterTarget::new(device, size);
+        resources.filter_targets = Some(FilterTargets {
+            requirements,
+            scene: requirements
+                .scene_texture
+                .then(|| create(size))
+                .transpose()?,
+            groups: (0..requirements.group_count)
+                .map(|_| create(size))
+                .collect::<Result<_>>()?,
+            levels: (1..=requirements.level_count())
+                .map(|level| {
+                    let size = blur_level_size(size, level);
+                    let is_blurred = requirements.blur_levels & (1 << (level - 1)) != 0;
+                    Ok((create(size)?, is_blurred.then(|| create(size)).transpose()?))
+                })
+                .collect::<Result<_>>()?,
+        });
+        Ok(())
+    }
+
+    /// The view that primitives are drawn into at the given group nesting depth.
+    fn target_view(&self, group_depth: usize) -> Result<Option<ID3D11RenderTargetView>> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        Ok(resources
+            .filter_targets
+            .as_ref()
+            .and_then(|targets| targets.target(group_depth))
+            .map_or_else(
+                || resources.render_target_view.clone(),
+                |target| target.render_target_view.clone(),
+            ))
+    }
+
+    fn draw_filter(&mut self, filter: &PaintFilter, groups: &mut FilterGroups) -> Result<()> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let targets = resources
+            .filter_targets
+            .as_ref()
+            .context("filter targets missing")?;
+        let blurred = match filter.kind {
+            FilterKind::Backdrop => targets.target(groups.depth),
+            FilterKind::Start => {
+                let isolated = groups.depth < targets.groups.len();
+                groups.stack.push(isolated);
+                if !isolated {
+                    return Ok(());
+                }
+                groups.depth += 1;
+                let view = self.target_view(groups.depth)?;
+                let devices = self.devices.as_ref().context("devices missing")?;
+                // SAFETY: The view belongs to this renderer's device and is kept alive by `view`.
+                unsafe {
+                    devices.device_context.ClearRenderTargetView(
+                        view.as_ref().context("missing group view")?,
+                        &[0.0; 4],
+                    );
+                }
+                None
+            }
+            FilterKind::End => {
+                if groups.stack.pop() != Some(true) {
+                    return Ok(());
+                }
+                let source = targets.target(groups.depth);
+                groups.depth -= 1;
+                source
+            }
+        };
+        if let Some(source) = blurred {
+            let target = self.target_view(groups.depth)?;
+            self.blur(filter, &source.shader_resource_view, &target)?;
+        }
+        let view = self.target_view(groups.depth)?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        // SAFETY: The views are owned by this renderer and outlive the call.
+        unsafe {
+            devices.device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+        }
+        Ok(())
+    }
+
+    fn blur(
+        &self,
+        filter: &PaintFilter,
+        source: &Option<ID3D11ShaderResourceView>,
+        target: &Option<ID3D11RenderTargetView>,
+    ) -> Result<()> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let targets = resources
+            .filter_targets
+            .as_ref()
+            .context("filter targets missing")?;
+        let Some(plan) = filter.blur_plan(self.viewport_size()) else {
+            return Ok(());
+        };
+        let device_context = &self
+            .devices
+            .as_ref()
+            .context("devices missing")?
+            .device_context;
+        let pipelines = &self.pipelines.blur;
+        let level = plan.downsample.len();
+        let Some((ping, Some(pong))) = targets.levels.get(level - 1) else {
+            return Ok(());
+        };
+        let viewport = |level| {
+            let size = blur_level_size(self.viewport_size(), level);
+            D3D11_VIEWPORT {
+                Width: size.width.0 as f32,
+                Height: size.height.0 as f32,
+                ..resources.viewport
+            }
+        };
+
+        let mut passes = Vec::with_capacity(level + 2);
+        let mut downsampled = source;
+        for ((step, pass), (level_ping, _)) in (1..).zip(&plan.downsample).zip(&targets.levels) {
+            passes.push((&pipelines.downsample, downsampled, level_ping, step, pass));
+            downsampled = &level_ping.shader_resource_view;
+        }
+        passes.push((
+            &pipelines.gaussian,
+            &ping.shader_resource_view,
+            pong,
+            level,
+            &plan.horizontal,
+        ));
+        passes.push((
+            &pipelines.gaussian,
+            &pong.shader_resource_view,
+            ping,
+            level,
+            &plan.vertical,
+        ));
+
+        for (shaders, source, target, level, pass) in passes {
+            let [x, y, width, height] = pass.scissor.map(|value| value as i32);
+            // SAFETY: The view and state belong to this device, and the rect is copied.
+            unsafe {
+                device_context.ClearRenderTargetView(
+                    target
+                        .render_target_view
+                        .as_ref()
+                        .context("missing blur view")?,
+                    &[0.0; 4],
+                );
+                device_context.RSSetState(&pipelines.rasterizer_state);
+                device_context.RSSetScissorRects(Some(&[RECT {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + height,
+                }]));
+            }
+            self.blur_pass(
+                shaders,
+                &pipelines.opaque_blend_state,
+                source,
+                &target.render_target_view,
+                viewport(level),
+                pass.params,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                3,
+            )?;
+        }
+        set_rasterizer_state(
+            &self.devices.as_ref().context("devices missing")?.device,
+            device_context,
+        )?;
+        self.blur_pass(
+            &pipelines.composite,
+            &pipelines.composite_blend_state,
+            &ping.shader_resource_view,
+            target,
+            resources.viewport,
+            plan.composite,
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            4,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blur_pass(
+        &self,
+        (vertex, fragment): &(ID3D11VertexShader, ID3D11PixelShader),
+        blend_state: &ID3D11BlendState,
+        source: &Option<ID3D11ShaderResourceView>,
+        target: &Option<ID3D11RenderTargetView>,
+        viewport: D3D11_VIEWPORT,
+        params: BlurParams,
+        topology: D3D_PRIMITIVE_TOPOLOGY,
+        vertex_count: u32,
+    ) -> Result<()> {
+        let device_context = &self
+            .devices
+            .as_ref()
+            .context("devices missing")?
+            .device_context;
+        let params_buffer = &self.pipelines.blur.params_buffer;
+        update_buffer(
+            device_context,
+            params_buffer
+                .as_ref()
+                .context("blur params buffer missing")?,
+            &[BlurConstants(params)],
+        )?;
+        set_pipeline_state(
+            device_context,
+            &[None],
+            topology,
+            vertex,
+            fragment,
+            blend_state,
+            &self.pipelines.blur.depth_stencil_state,
+        );
+        // SAFETY: Every bound object belongs to this device and is alive for the draw.
+        unsafe {
+            device_context.OMSetRenderTargets(Some(slice::from_ref(target)), None);
+            device_context.RSSetViewports(Some(slice::from_ref(&viewport)));
+            device_context.VSSetConstantBuffers(2, Some(slice::from_ref(params_buffer)));
+            device_context.PSSetConstantBuffers(2, Some(slice::from_ref(params_buffer)));
+            device_context.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+            device_context.PSSetShaderResources(0, Some(slice::from_ref(source)));
+            device_context.Draw(vertex_count, 0);
+            device_context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
+    }
+
+    fn present_filter_scene(&self) -> Result<()> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let Some(scene) = resources
+            .filter_targets
+            .as_ref()
+            .and_then(|targets| targets.scene.as_ref())
+        else {
+            return Ok(());
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let render_target = resources
+            .render_target
+            .as_ref()
+            .context("missing render target")?;
+        // SAFETY: Both textures share a size and format, and no target is bound during the copy.
+        unsafe {
+            devices.device_context.OMSetRenderTargets(None, None);
+            devices
+                .device_context
+                .CopyResource(render_target, &scene.texture);
+            devices.device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+        }
         Ok(())
     }
 
@@ -908,6 +1272,7 @@ impl D3D11Renderer {
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
+            None,
         )
     }
 
@@ -916,6 +1281,7 @@ impl D3D11Renderer {
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
+        in_group: bool,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -934,6 +1300,7 @@ impl D3D11Renderer {
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
+            in_group.then_some(&self.pipelines.subpixel_in_group_blend_state),
         )
     }
 
@@ -960,6 +1327,7 @@ impl D3D11Renderer {
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
+            None,
         )
     }
 
@@ -1058,6 +1426,7 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
+            filter_targets: None,
         })
     }
 
@@ -1080,6 +1449,7 @@ impl DirectXResources {
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
+        self.filter_targets = None;
         Ok(())
     }
 }
@@ -1150,6 +1520,66 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            subpixel_in_group_blend_state: create_blend_state_for_subpixel_in_group(device)?,
+            blur: BlurPipelines::new(device)?,
+        })
+    }
+}
+
+impl BlurPipelines {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let shaders = |module| -> Result<(ID3D11VertexShader, ID3D11PixelShader)> {
+            Ok((
+                create_vertex_shader(device, shader_bytes(module, ShaderStage::Vertex)?)?,
+                create_fragment_shader(device, shader_bytes(module, ShaderStage::Fragment)?)?,
+            ))
+        };
+        Ok(Self {
+            downsample: shaders(ShaderModule::BlurDownsample)?,
+            gaussian: shaders(ShaderModule::Blur)?,
+            composite: shaders(ShaderModule::BlurComposite)?,
+            opaque_blend_state: create_opaque_blend_state(device)?,
+            composite_blend_state: create_premultiplied_blend_state(device)?,
+            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
+            rasterizer_state: create_rasterizer_state(device, true)?,
+            params_buffer: create_constant_buffer::<BlurConstants>(device)?,
+        })
+    }
+}
+
+impl FilterTarget {
+    fn new(device: &ID3D11Device, size: Size<DevicePixels>) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.width.0 as u32,
+            Height: size.height.0 as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: RENDER_TARGET_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        // SAFETY: The description is valid and the output pointer is writable.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        let texture = texture.context("creating blur texture")?;
+        let mut render_target_view = None;
+        // SAFETY: The texture was just created on this device with render target binding.
+        unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut render_target_view))? };
+        let mut shader_resource_view = None;
+        // SAFETY: The texture was just created on this device with shader resource binding.
+        unsafe {
+            device.CreateShaderResourceView(&texture, None, Some(&mut shader_resource_view))?
+        };
+        Ok(Self {
+            texture,
+            render_target_view,
+            shader_resource_view,
         })
     }
 }
@@ -1217,8 +1647,13 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    _pad: [u32; 2],
+    disable_opaque_quads: u32,
+    _pad: u32,
 }
+
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(16))]
+struct BlurConstants(BlurParams);
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C, align(16))]
@@ -1357,6 +1792,7 @@ impl<T> PipelineState<T> {
         sampler: &[Option<ID3D11SamplerState>],
         first_instance: u32,
         instance_count: u32,
+        blend_state: Option<&ID3D11BlendState>,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
@@ -1366,7 +1802,7 @@ impl<T> PipelineState<T> {
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
-            &self.blend_state,
+            blend_state.unwrap_or(&self.blend_state),
             &self.depth_stencil_state,
         );
         unsafe {
@@ -1665,6 +2101,13 @@ fn create_depth_stencil_texture_and_view(
 
 #[inline]
 fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+    let rasterizer_state = create_rasterizer_state(device, false)?;
+    // SAFETY: The state was just created on the context's device.
+    unsafe { device_context.RSSetState(&rasterizer_state) };
+    Ok(())
+}
+
+fn create_rasterizer_state(device: &ID3D11Device, scissor: bool) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1673,17 +2116,14 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissor.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
-        let mut state = None;
-        device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    let mut state = None;
+    // SAFETY: The description is valid and the output pointer is writable.
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut state))? };
+    state.context("creating rasterizer state")
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
@@ -1703,6 +2143,38 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
         device.CreateBlendState(&desc, Some(&mut state))?;
         Ok(state.unwrap())
     }
+}
+
+fn create_premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let mut state = None;
+    // SAFETY: The description is valid and the output pointer is writable.
+    unsafe { device.CreateBlendState(&desc, Some(&mut state))? };
+    state.context("creating blend state")
+}
+
+fn create_blend_state_for_subpixel_in_group(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC1_COLOR;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC1_COLOR;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_SRC1_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC1_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let mut state = None;
+    // SAFETY: The description is valid and the output pointer is writable.
+    unsafe { device.CreateBlendState(&desc, Some(&mut state))? };
+    state.context("creating blend state")
 }
 
 #[inline]
@@ -1916,6 +2388,9 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        BlurDownsample,
+        Blur,
+        BlurComposite,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1959,6 +2434,20 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
+            }
+            (ShaderModule::BlurDownsample, ShaderStage::Vertex) => {
+                compiled_shader!("blur_downsample_vs")
+            }
+            (ShaderModule::BlurDownsample, ShaderStage::Fragment) => {
+                compiled_shader!("blur_downsample_ps")
+            }
+            (ShaderModule::Blur, ShaderStage::Vertex) => compiled_shader!("blur_vs"),
+            (ShaderModule::Blur, ShaderStage::Fragment) => compiled_shader!("blur_ps"),
+            (ShaderModule::BlurComposite, ShaderStage::Vertex) => {
+                compiled_shader!("blur_composite_vs")
+            }
+            (ShaderModule::BlurComposite, ShaderStage::Fragment) => {
+                compiled_shader!("blur_composite_ps")
             }
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
