@@ -16,7 +16,7 @@ doctest = false
 [dependencies]
 schemars.workspace = true
 serde.workspace = true
-smol_str = { version = "0.3.6", default-features = false, features = ["serde"] }
+smol_str = { version = "0.3.7", default-features = false, features = ["serde"] }
 
 [lints]
 workspace = true

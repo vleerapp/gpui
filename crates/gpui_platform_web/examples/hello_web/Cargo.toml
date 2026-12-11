@@ -47,18 +47,18 @@ name = "http-client-test"
 path = "http_client_test.rs"
 
 [dependencies]
-anyhow = "1"
-futures = "0.3"
+anyhow = "1.0.105"
+futures = "0.3.34"
 gpui = { path = "../../../gpui" }
 gpui_platform = { path = "../../../gpui_platform" }
 gpui_util = { path = "../../../gpui_util" }
 gpui_platform_web = { path = "../.." }
 http_client = { path = "../../../http_client", package = "gpui_http_client" }
-log = "0.4"
-unicode-segmentation = "1"
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
+log = "0.4.35"
+unicode-segmentation = "1.14.0"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
 wasm_thread = { version = "0.3.3", features = ["es_modules"] }
-web-sys = { version = "0.3", features = ["console", "Location", "Window"] }
-web-time = "1"
+web-sys = { version = "0.3.107", features = ["console", "Location", "Window"] }
+web-time = "1.1.0"
 
