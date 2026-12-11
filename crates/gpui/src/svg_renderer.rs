@@ -9,7 +9,7 @@ use resvg::tiny_skia::Pixmap;
 use smallvec::SmallVec;
 use std::{
     hash::Hash,
-    path::Path,
+    path::PathBuf,
     sync::{Arc, LazyLock, OnceLock},
 };
 
@@ -94,7 +94,7 @@ pub struct RenderSvgParams {
 /// A struct holding everything necessary to render SVGs.
 pub struct SvgRenderer {
     asset_source: Arc<dyn AssetSource>,
-    usvg_options: Arc<usvg::Options<'static>>,
+    font_resolver: Arc<SvgFontResolver>,
 }
 
 /// A parsed SVG document that can be rasterized at any scale.
@@ -138,92 +138,27 @@ impl From<f32> for SvgSize {
 impl SvgRenderer {
     /// Creates a new SVG renderer with the provided asset source.
     pub fn new(asset_source: Arc<dyn AssetSource>) -> Self {
-        static SYSTEM_FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
+        let font_resolver = Arc::new(SvgFontResolver {
+            asset_source: asset_source.clone(),
+            fontdb: OnceLock::new(),
         });
-
-        // Build the enriched font DB lazily on first SVG render rather than
-        // eagerly at construction time. This avoids the expensive deep-clone
-        // of the system font database for code paths that never render SVGs
-        // (e.g. tests).
-        let enriched_fontdb = Arc::new(OnceLock::<Mutex<FontDatabase>>::new());
-
-        let default_font_resolver = usvg::FontResolver::default_font_selector();
-        let font_resolver = Box::new({
-            let asset_source = asset_source.clone();
-            let enriched_fontdb = enriched_fontdb.clone();
-            move |font: &usvg::Font, db: &mut Arc<usvg::fontdb::Database>| {
-                let fontdb = enriched_fontdb.get_or_init(|| {
-                    let mut db = (**SYSTEM_FONT_DB).clone();
-                    load_bundled_fonts(&*asset_source, &mut db);
-                    fix_generic_font_families(&mut db);
-                    Mutex::new(FontDatabase {
-                        database: Arc::new(db),
-                        owned_faces: FxHashMap::default(),
-                        remaining_owned_bytes: MAX_OWNED_FONT_BYTES,
-                        fallback_faces: FxHashMap::default(),
-                    })
-                });
-                if db.is_empty() {
-                    *db = fontdb.lock().database.clone();
-                }
-                let id = default_font_resolver(font, db).or_else(|| {
-                    // fontdb doesn't recognize CSS system font keywords like "system-ui"
-                    // or "ui-sans-serif", so fall back to sans-serif before any face.
-                    let sans_query = usvg::fontdb::Query {
-                        families: &[usvg::fontdb::Family::SansSerif],
-                        ..Default::default()
-                    };
-                    db.query(&sans_query)
-                        .or_else(|| db.faces().next().map(|f| f.id))
-                })?;
-                Some(fontdb.lock().owned_face(db, id))
-            }
-        });
-        let default_fallback_selection = usvg::FontResolver::default_fallback_selector();
-        let fallback_selection = Box::new(
-            move |ch: char, fonts: &[usvg::fontdb::ID], db: &mut Arc<usvg::fontdb::Database>| {
-                let mut select = |fonts: &[usvg::fontdb::ID]| {
-                    if is_emoji_presentation(ch) {
-                        if let Some(id) =
-                            select_emoji_font(ch, fonts, db.as_ref(), EMOJI_FONT_FAMILIES)
-                        {
-                            return Some(id);
-                        }
-                    }
-
-                    default_fallback_selection(ch, fonts, db)
-                };
-                let Some(fontdb) = enriched_fontdb.get() else {
-                    return select(fonts);
-                };
-                let face = cached_fallback_face(fontdb, ch, fonts, select)?;
-                let owned_face = fontdb.lock().owned_face(db, face);
-                Some(if fonts.contains(&owned_face) {
-                    face
-                } else {
-                    owned_face
-                })
-            },
-        );
-        let options = usvg::Options {
-            font_resolver: usvg::FontResolver {
-                select_font: font_resolver,
-                select_fallback: fallback_selection,
-            },
-            ..Default::default()
-        };
         Self {
             asset_source,
-            usvg_options: Arc::new(options),
+            font_resolver,
         }
+    }
+
+    fn parse_tree(&self, bytes: &[u8]) -> Result<usvg::Tree, usvg::Error> {
+        let resolvers = usvg::Resolvers {
+            font: self.font_resolver.as_ref(),
+            ..Default::default()
+        };
+        usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)
     }
 
     /// Parses SVG data into a [`ParsedSvg`] that can be rasterized at any scale.
     pub fn parse_svg(&self, bytes: &[u8]) -> Result<ParsedSvg, usvg::Error> {
-        usvg::Tree::from_data(bytes, &self.usvg_options).map(ParsedSvg)
+        self.parse_tree(bytes).map(ParsedSvg)
     }
 
     /// Returns the advance of `text` drawn by this renderer as a single line of SVG `<text>`.
@@ -245,7 +180,7 @@ impl SvgRenderer {
         push_xml_escaped(&mut svg, text);
         svg.push_str("</text></svg>");
 
-        let tree = usvg::Tree::from_str(&svg, &self.usvg_options)?;
+        let tree = self.parse_tree(svg.as_bytes())?;
         Ok(underline_width(tree.root()))
     }
 
@@ -320,7 +255,7 @@ impl SvgRenderer {
     }
 
     fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
-        let tree = usvg::Tree::from_data(bytes, &self.usvg_options)?;
+        let tree = self.parse_tree(bytes)?;
         rasterize_tree(&tree, size)
     }
 }
@@ -368,72 +303,184 @@ const MAX_OWNED_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
 struct FontDatabase {
     database: Arc<usvg::fontdb::Database>,
-    owned_faces: FxHashMap<usvg::fontdb::ID, usvg::fontdb::ID>,
+    face_ids: Vec<usvg::fontdb::ID>,
+    face_keys: FxHashMap<usvg::fontdb::ID, usvg::FontKey>,
+    owned_files: FxHashMap<PathBuf, Arc<Vec<u8>>>,
     remaining_owned_bytes: u64,
     fallback_faces: FxHashMap<(usvg::fontdb::ID, char), Option<usvg::fontdb::ID>>,
 }
 
 impl FontDatabase {
-    fn owned_face(
-        &mut self,
-        db: &mut Arc<usvg::fontdb::Database>,
-        id: usvg::fontdb::ID,
-    ) -> usvg::fontdb::ID {
-        let Some(usvg::fontdb::Source::File(path)) = db.face(id).map(|face| face.source.clone())
-        else {
-            return id;
-        };
-        if !self.owned_faces.contains_key(&id) {
-            self.own_font_file(&path);
+    fn new(database: usvg::fontdb::Database, remaining_owned_bytes: u64) -> Self {
+        let face_ids = database.faces().map(|face| face.id).collect::<Vec<_>>();
+        let face_keys = face_ids
+            .iter()
+            .zip(0..)
+            .map(|(id, key)| (*id, usvg::FontKey(key)))
+            .collect();
+        Self {
+            database: Arc::new(database),
+            face_ids,
+            face_keys,
+            owned_files: FxHashMap::default(),
+            remaining_owned_bytes,
+            fallback_faces: FxHashMap::default(),
         }
-        *db = self.database.clone();
-        self.owned_faces.get(&id).copied().unwrap_or(id)
     }
 
-    fn own_font_file(&mut self, path: &Path) {
-        let file_faces = self
-            .database
-            .faces()
-            .filter(|face| {
-                matches!(&face.source, usvg::fontdb::Source::File(face_path) if face_path == path)
-            })
-            .map(|face| (face.id, face.index))
-            .collect::<Vec<_>>();
-        let remaining_owned_bytes = self.remaining_owned_bytes;
-        let data = std::fs::metadata(path).and_then(|metadata| {
-            (metadata.len() <= remaining_owned_bytes)
-                .then(|| std::fs::read(path))
-                .transpose()
-        });
-        let owned_ids = match data {
-            Ok(Some(data)) if data.len() as u64 <= remaining_owned_bytes => {
-                let size = data.len() as u64;
-                let owned_ids = Arc::make_mut(&mut self.database)
-                    .load_font_source(usvg::fontdb::Source::Binary(Arc::new(data)));
-                if !owned_ids.is_empty() {
-                    self.remaining_owned_bytes -= size;
-                }
-                owned_ids
-            }
-            Ok(_) => Default::default(),
-            Err(error) => {
-                log::warn!("Failed to read font {path:?}: {error}");
-                Default::default()
-            }
-        };
-        for (id, index) in file_faces {
-            let owned_id = owned_ids
-                .iter()
-                .copied()
-                .find(|owned_id| {
-                    self.database
-                        .face(*owned_id)
-                        .is_some_and(|face| face.index == index)
-                })
-                .unwrap_or(id);
-            self.owned_faces.insert(id, owned_id);
+    fn id(&self, key: usvg::FontKey) -> Option<usvg::fontdb::ID> {
+        self.face_ids.get(usize::try_from(key.0).ok()?).copied()
+    }
+
+    fn load(&mut self, id: usvg::fontdb::ID) -> Option<usvg::FontData> {
+        match self.database.face_source(id)? {
+            (usvg::fontdb::Source::Binary(data), index) => Some(usvg::FontData { data, index }),
+            (usvg::fontdb::Source::File(path), index) => match self.own_font_file(path) {
+                Some(data) => Some(usvg::FontData { data, index }),
+                None => self.copy_face_data(id),
+            },
+            #[allow(unreachable_patterns)]
+            _ => self.copy_face_data(id),
         }
     }
+
+    fn copy_face_data(&self, id: usvg::fontdb::ID) -> Option<usvg::FontData> {
+        self.database
+            .with_face_data(id, |data, index| usvg::FontData::new(data.to_vec(), index))
+    }
+
+    fn own_font_file(&mut self, path: PathBuf) -> Option<Arc<Vec<u8>>> {
+        if let Some(data) = self.owned_files.get(&path) {
+            return Some(data.clone());
+        }
+        let remaining_owned_bytes = self.remaining_owned_bytes;
+        let data = std::fs::metadata(&path).and_then(|metadata| {
+            (metadata.len() <= remaining_owned_bytes)
+                .then(|| std::fs::read(&path))
+                .transpose()
+        });
+        match data {
+            Ok(Some(data)) if data.len() as u64 <= remaining_owned_bytes => {
+                self.remaining_owned_bytes -= data.len() as u64;
+                let data = Arc::new(data);
+                self.owned_files.insert(path, data.clone());
+                Some(data)
+            }
+            Ok(_) => None,
+            Err(error) => {
+                log::warn!("Failed to read font {path:?}: {error}");
+                None
+            }
+        }
+    }
+}
+
+struct SvgFontResolver {
+    asset_source: Arc<dyn AssetSource>,
+    fontdb: OnceLock<Mutex<FontDatabase>>,
+}
+
+impl SvgFontResolver {
+    fn fontdb(&self) -> &Mutex<FontDatabase> {
+        static SYSTEM_FONT_DB: LazyLock<usvg::fontdb::Database> = LazyLock::new(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            db
+        });
+
+        self.fontdb.get_or_init(|| {
+            let mut db = SYSTEM_FONT_DB.clone();
+            load_bundled_fonts(&*self.asset_source, &mut db);
+            fix_generic_font_families(&mut db);
+            Mutex::new(FontDatabase::new(db, MAX_OWNED_FONT_BYTES))
+        })
+    }
+}
+
+impl usvg::FontResolver for SvgFontResolver {
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        let fontdb = self.fontdb().lock();
+        let families = font
+            .families()
+            .iter()
+            .map(|family| match family {
+                usvg::FontFamily::Serif => usvg::fontdb::Family::Serif,
+                usvg::FontFamily::SansSerif => usvg::fontdb::Family::SansSerif,
+                usvg::FontFamily::Cursive => usvg::fontdb::Family::Cursive,
+                usvg::FontFamily::Fantasy => usvg::fontdb::Family::Fantasy,
+                usvg::FontFamily::Monospace => usvg::fontdb::Family::Monospace,
+                usvg::FontFamily::Named(name) => usvg::fontdb::Family::Name(name),
+            })
+            .chain([usvg::fontdb::Family::Serif])
+            .collect::<SmallVec<[_; 4]>>();
+        let query = usvg::fontdb::Query {
+            families: &families,
+            weight: usvg::fontdb::Weight(font.weight()),
+            stretch: font.stretch().into(),
+            style: font.style().into(),
+        };
+        // fontdb doesn't recognize CSS system font keywords like "system-ui"
+        // or "ui-sans-serif", so fall back to sans-serif before any face.
+        let sans_query = usvg::fontdb::Query {
+            families: &[usvg::fontdb::Family::SansSerif],
+            ..Default::default()
+        };
+        let id = fontdb
+            .database
+            .query(&query)
+            .or_else(|| fontdb.database.query(&sans_query))
+            .or_else(|| fontdb.database.faces().next().map(|face| face.id))?;
+        fontdb.face_keys.get(&id).copied()
+    }
+
+    fn select_fallback(
+        &self,
+        ch: char,
+        _: &usvg::Font,
+        used: &[usvg::FontKey],
+    ) -> Option<usvg::FontKey> {
+        let fontdb = self.fontdb();
+        let (database, fonts) = {
+            let fontdb = fontdb.lock();
+            let fonts = used
+                .iter()
+                .filter_map(|key| fontdb.id(*key))
+                .collect::<SmallVec<[_; 4]>>();
+            (fontdb.database.clone(), fonts)
+        };
+        let face = cached_fallback_face(fontdb, ch, &fonts, |excluded| {
+            if is_emoji_presentation(ch)
+                && let Some(id) = select_emoji_font(ch, excluded, &database, EMOJI_FONT_FAMILIES)
+            {
+                return Some(id);
+            }
+            select_fallback_font(ch, excluded, &database)
+        })?;
+        fontdb.lock().face_keys.get(&face).copied()
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        let mut fontdb = self.fontdb().lock();
+        let id = fontdb.id(key)?;
+        fontdb.load(id)
+    }
+}
+
+fn select_fallback_font(
+    ch: char,
+    fonts: &[usvg::fontdb::ID],
+    db: &usvg::fontdb::Database,
+) -> Option<usvg::fontdb::ID> {
+    let base = db.face(*fonts.first()?)?;
+    db.faces()
+        .find(|face| {
+            !fonts.contains(&face.id)
+                && (base.style == face.style
+                    || base.weight == face.weight
+                    || base.stretch == face.stretch)
+                && font_has_char(db, face.id, ch)
+        })
+        .map(|face| face.id)
 }
 
 const MAX_CACHED_FALLBACK_FACES: usize = 16 * 1024;
@@ -658,28 +705,31 @@ mod tests {
         let mut database = Database::new();
         database.load_font_file(&plex_path)?;
         database.load_font_file(&lilex_path)?;
-        let mut fonts = FontDatabase {
-            database: Arc::new(database),
-            owned_faces: FxHashMap::default(),
-            remaining_owned_bytes: IBM_PLEX_REGULAR.len() as u64,
-            fallback_faces: FxHashMap::default(),
-        };
-        let mut db = fonts.database.clone();
-        let face_ids = db.faces().map(|face| face.id).collect::<Vec<_>>();
-        let (plex_id, lilex_id) = (face_ids[0], face_ids[1]);
+        let mut fonts = FontDatabase::new(database, IBM_PLEX_REGULAR.len() as u64);
+        let (plex_id, lilex_id) = (fonts.face_ids[0], fonts.face_ids[1]);
+        let data_len = |data: Option<usvg::FontData>| data.map(|data| data.as_bytes().len());
 
-        let owned_plex_id = fonts.owned_face(&mut db, plex_id);
-        let owned_lilex_id = fonts.owned_face(&mut db, lilex_id);
+        let first_lens = (
+            data_len(fonts.load(plex_id)),
+            data_len(fonts.load(lilex_id)),
+        );
         std::fs::write(&plex_path, b"changed")?;
-        let data_len = |id| db.with_face_data(id, |data, _| data.len());
-        let data_lens = (data_len(plex_id), data_len(owned_plex_id));
+        std::fs::write(&lilex_path, b"changed")?;
+        let second_lens = (
+            data_len(fonts.load(plex_id)),
+            fonts
+                .copy_face_data(lilex_id)
+                .map(|data| data.as_bytes().len()),
+        );
         std::fs::remove_file(&plex_path)?;
         std::fs::remove_file(&lilex_path)?;
 
-        assert_eq!(data_lens, (Some(7), Some(IBM_PLEX_REGULAR.len())));
-        assert_eq!(owned_lilex_id, lilex_id);
+        assert_eq!(
+            first_lens,
+            (Some(IBM_PLEX_REGULAR.len()), Some(LILEX_REGULAR.len()))
+        );
+        assert_eq!(second_lens, (Some(IBM_PLEX_REGULAR.len()), Some(7)));
         assert_eq!(fonts.remaining_owned_bytes, 0);
-        assert_eq!(fonts.owned_face(&mut db, plex_id), owned_plex_id);
         Ok(())
     }
 
@@ -688,12 +738,7 @@ mod tests {
         let database = db_with_bundled_fonts();
         let face_ids = database.faces().map(|face| face.id).collect::<Vec<_>>();
         let (base, fallback) = (face_ids[0], face_ids[1]);
-        let fontdb = Mutex::new(FontDatabase {
-            database: Arc::new(database),
-            owned_faces: FxHashMap::default(),
-            remaining_owned_bytes: 0,
-            fallback_faces: FxHashMap::default(),
-        });
+        let fontdb = Mutex::new(FontDatabase::new(database, 0));
         let selections = Cell::new(0);
         let fallback_face = |ch, fonts: &[usvg::fontdb::ID]| {
             cached_fallback_face(&fontdb, ch, fonts, |excluded| {
@@ -725,8 +770,9 @@ mod tests {
         let mut db = Database::new();
         db.load_font_data(IBM_PLEX_REGULAR.to_vec());
         db.load_font_data(LILEX_REGULAR.to_vec());
-        let options = usvg::Options {
-            fontdb: std::sync::Arc::new(db),
+        let font = usvg::FontdbResolver::new(move || db);
+        let resolvers = usvg::Resolvers {
+            font: &font,
             ..Default::default()
         };
 
@@ -741,7 +787,7 @@ mod tests {
 
         // Before the fix this aborts via panic with a message like
         // "removal index (is 5) should be < len (is 5)".
-        usvg::Tree::from_data(svg.as_bytes(), &options)
+        usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default(), &resolvers)
             .expect("SVG with mixed-font text should parse");
     }
 
