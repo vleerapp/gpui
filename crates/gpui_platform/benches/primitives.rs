@@ -15,7 +15,7 @@ use gpui::{
     BoxShadow, ContentMask, Context, Corners, DevicePixels, Hsla, IntoElement, PaintedPath, Path,
     PathBuilder, Pixels, Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId,
     TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
-    private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
+    private::rand::{RngExt as _, SeedableRng as _, rngs::StdRng},
     px, size,
 };
 

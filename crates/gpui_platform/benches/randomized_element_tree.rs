@@ -31,7 +31,7 @@ use std::{
 use gpui::prelude::*;
 use gpui::{
     BenchAppContext, Context, Entity, Window,
-    private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
+    private::rand::{RngExt as _, SeedableRng as _, rngs::StdRng},
     randomized_element_tree::{
         ChangeLocality, RandomizedElementTree, RandomizedElementTreeBounds,
         RandomizedElementTreeConfig, RandomizedElementTreeMutation,

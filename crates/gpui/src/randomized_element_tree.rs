@@ -9,7 +9,7 @@ use crate::{
     deferred, div, fill, list, point, px, relative, rems, size, uniform_list, util::FluentBuilder,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
-use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
 use std::{
     cell::RefCell,
     ops::RangeInclusive,

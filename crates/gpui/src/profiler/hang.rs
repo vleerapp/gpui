@@ -668,7 +668,7 @@ mod tests {
 
     use gpui_scheduler::{Clock as _, SpawnTime, TestClock};
     use proptest::prelude::*;
-    use rand::{Rng as _, rngs::StdRng};
+    use rand::rngs::StdRng;
 
     use crate::{
         self as gpui, AnyView, AppContext as _, Context, FocusHandle, InteractiveElement,

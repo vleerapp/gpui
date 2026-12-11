@@ -864,7 +864,7 @@ impl BoundsTree {
 mod tests {
     use super::*;
     use crate::{Bounds, Point, ScaledPixels, Size};
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
 
     #[test]
     fn test_insert() {
@@ -962,7 +962,7 @@ mod tests {
     ];
 
     impl KindMode {
-        fn kinds(self, rng: &mut impl Rng) -> (PrimitiveKind, PrimitiveKind) {
+        fn kinds(self, rng: &mut impl RngExt) -> (PrimitiveKind, PrimitiveKind) {
             match self {
                 KindMode::Shared => (PrimitiveKind::Quad, PrimitiveKind::Quad),
                 KindMode::MonochromeSpriteUnderline => {
@@ -1174,11 +1174,11 @@ mod tests {
             .unwrap_or(0)
     }
 
-    fn log_uniform(rng: &mut impl Rng, min: f32, max: f32) -> f32 {
+    fn log_uniform(rng: &mut impl RngExt, min: f32, max: f32) -> f32 {
         rng.random_range(min.ln()..max.ln()).exp()
     }
 
-    fn overlap_scenario(rng: &mut impl Rng) -> Vec<Bounds<ScaledPixels>> {
+    fn overlap_scenario(rng: &mut impl RngExt) -> Vec<Bounds<ScaledPixels>> {
         (0..ITEM_COUNT)
             .map(|_| {
                 bounds(
@@ -1206,7 +1206,7 @@ mod tests {
         items
     }
 
-    fn clusters_scenario(rng: &mut impl Rng) -> Vec<Bounds<ScaledPixels>> {
+    fn clusters_scenario(rng: &mut impl RngExt) -> Vec<Bounds<ScaledPixels>> {
         let centers: Vec<(f32, f32)> = (0..24)
             .map(|_| {
                 (
@@ -1228,7 +1228,7 @@ mod tests {
             .collect()
     }
 
-    fn grid_scenario(rng: &mut impl Rng) -> Vec<Bounds<ScaledPixels>> {
+    fn grid_scenario(rng: &mut impl RngExt) -> Vec<Bounds<ScaledPixels>> {
         let columns = 50;
         (0..ITEM_COUNT)
             .map(|item_index| {
@@ -1248,7 +1248,7 @@ mod tests {
             .collect()
     }
 
-    fn stripes_scenario(rng: &mut impl Rng) -> Vec<Bounds<ScaledPixels>> {
+    fn stripes_scenario(rng: &mut impl RngExt) -> Vec<Bounds<ScaledPixels>> {
         (0..ITEM_COUNT)
             .map(|item_index| {
                 let offset = (item_index % 200) as f32 * 18.0;
@@ -1261,7 +1261,7 @@ mod tests {
             .collect()
     }
 
-    fn overlay_scenario(rng: &mut impl Rng) -> Vec<Bounds<ScaledPixels>> {
+    fn overlay_scenario(rng: &mut impl RngExt) -> Vec<Bounds<ScaledPixels>> {
         (0..ITEM_COUNT)
             .map(|item_index| {
                 if item_index % 250 == 249 {
@@ -1283,7 +1283,7 @@ mod tests {
             .collect()
     }
 
-    fn random_scenario(rng: &mut impl Rng) -> Vec<Bounds<ScaledPixels>> {
+    fn random_scenario(rng: &mut impl RngExt) -> Vec<Bounds<ScaledPixels>> {
         (0..ITEM_COUNT)
             .map(|_| {
                 bounds(
@@ -1299,7 +1299,7 @@ mod tests {
     fn with_kinds(
         items: &[Bounds<ScaledPixels>],
         mode: KindMode,
-        rng: &mut impl Rng,
+        rng: &mut impl RngExt,
     ) -> Vec<(Bounds<ScaledPixels>, PrimitiveKind, PrimitiveKind)> {
         items
             .iter()
