@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use send_wrapper::SendWrapper;
 use std::{
     cell::{Cell, RefCell},
     num::NonZeroIsize,
@@ -1170,8 +1171,8 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
-#[implement(IDropTarget)]
-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
+#[implement(IDropTarget, Agile = false)]
+struct WindowsDragDropHandler(pub SendWrapper<Rc<WindowsWindowInner>>);
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1565,7 +1566,7 @@ fn get_module_handle() -> HMODULE {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(window.clone());
+    let handler = WindowsDragDropHandler(SendWrapper::new(window.clone()));
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.

@@ -796,8 +796,8 @@ impl DirectWriteState {
                 DWRITE_MEASURING_MODE_NATURAL,
                 grid_fit_mode,
                 antialias_mode,
-                origin.X,
-                origin.Y,
+                origin.x,
+                origin.y,
             )?)
         })
     }
@@ -1870,7 +1870,7 @@ fn get_name(string: IDWriteLocalizedStrings, locale: &HSTRING) -> Result<String>
             // font with just a Traditional Chinese name. Take the first name they have.
             // SAFETY: `string` is a valid `IDWriteLocalizedStrings` owned by this function.
             let count = unsafe { string.GetCount() };
-            anyhow::ensure!(count > 0, "No localised string for {locale}");
+            anyhow::ensure!(count > 0, "No localised string for {}", locale.display());
             locale_name_index = 0;
         }
     }

@@ -1,3 +1,4 @@
+use send_wrapper::SendWrapper;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -133,16 +134,16 @@ enum GestureKind {
     Pinch,
 }
 
-#[windows_core::implement(IDirectManipulationViewportEventHandler)]
+#[windows_core::implement(IDirectManipulationViewportEventHandler, Agile = false)]
 struct DirectManipulationEventHandler {
-    window: HWND,
-    scale_factor: Rc<Cell<f32>>,
-    gesture_kind: Cell<GestureKind>,
-    last_scale: Cell<f32>,
-    last_x_offset: Cell<f32>,
-    last_y_offset: Cell<f32>,
-    scroll_phase: Cell<TouchPhase>,
-    pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    window: SendWrapper<HWND>,
+    scale_factor: SendWrapper<Rc<Cell<f32>>>,
+    gesture_kind: SendWrapper<Cell<GestureKind>>,
+    last_scale: SendWrapper<Cell<f32>>,
+    last_x_offset: SendWrapper<Cell<f32>>,
+    last_y_offset: SendWrapper<Cell<f32>>,
+    scroll_phase: SendWrapper<Cell<TouchPhase>>,
+    pending_events: SendWrapper<Rc<RefCell<Vec<PlatformInput>>>>,
 }
 
 impl DirectManipulationEventHandler {
@@ -152,14 +153,14 @@ impl DirectManipulationEventHandler {
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
     ) -> Self {
         Self {
-            window,
-            scale_factor,
-            gesture_kind: Cell::new(GestureKind::None),
-            last_scale: Cell::new(1.0),
-            last_x_offset: Cell::new(0.0),
-            last_y_offset: Cell::new(0.0),
-            scroll_phase: Cell::new(TouchPhase::Started),
-            pending_events,
+            window: SendWrapper::new(window),
+            scale_factor: SendWrapper::new(scale_factor),
+            gesture_kind: SendWrapper::new(Cell::new(GestureKind::None)),
+            last_scale: SendWrapper::new(Cell::new(1.0)),
+            last_x_offset: SendWrapper::new(Cell::new(0.0)),
+            last_y_offset: SendWrapper::new(Cell::new(0.0)),
+            scroll_phase: SendWrapper::new(Cell::new(TouchPhase::Started)),
+            pending_events: SendWrapper::new(pending_events),
         }
     }
 
@@ -198,7 +199,7 @@ impl DirectManipulationEventHandler {
         unsafe {
             let mut point: POINT = std::mem::zeroed();
             let _ = GetCursorPos(&mut point);
-            let _ = ScreenToClient(self.window, &mut point);
+            let _ = ScreenToClient(*self.window, &mut point);
             logical_point(point.x as f32, point.y as f32, scale_factor)
         }
     }
