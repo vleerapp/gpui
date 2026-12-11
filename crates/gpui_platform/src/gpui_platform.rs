@@ -81,31 +81,38 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     }
 }
 
-/// Returns the current platform's text system for benchmark contexts, built once per
-/// thread and shared by every context on it.
-///
-/// On Linux, builds [`gpui_renderer_wgpu::CosmicTextSystem`] directly so benchmarks get real text
-/// shaping with `--features bench-support` alone, without requiring `x11`/`wayland` or
-/// spawning a full platform dispatcher.
+/// Returns the current platform's [`current_text_system`] for benchmark contexts, built once
+/// per thread and shared by every context on it.
 #[cfg(feature = "bench-support")]
 pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
     thread_local! {
-        static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> = {
-            #[cfg(target_os = "linux")]
-            {
-                std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("IBM Plex Sans"))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                current_platform(true).text_system()
-            }
-        };
+        static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> = current_text_system();
     }
     TEXT_SYSTEM.with(|text_system| text_system.clone())
 }
 
+/// Returns a new instance of the current platform's real text system, built without a
+/// [`Platform`].
+///
+/// Headless platforms may shape no text, and the macOS platform can only be created on the main
+/// thread, so tests and benchmarks that exercise text shaping use this instead of
+/// `current_platform(true).text_system()`.
+#[cfg(feature = "text-system")]
+pub fn current_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
+    cfg_select! {
+        target_os = "linux" => {
+            std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("IBM Plex Sans"))
+        }
+        target_os = "windows" => {
+            gpui_platform_windows::text_system().expect("failed to create DirectWriteTextSystem")
+        }
+        target_os = "macos" => std::sync::Arc::new(gpui_platform_macos::AppleTextSystem::new()),
+        _ => current_platform(true).text_system(),
+    }
+}
+
 /// Returns a new [`HeadlessRenderer`] for the current platform, if available.
-#[cfg(any(feature = "bench-support", feature = "test-support"))]
+#[cfg(feature = "headless-renderer")]
 pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::PlatformHeadlessRenderer>>>
 {
     cfg_select! {

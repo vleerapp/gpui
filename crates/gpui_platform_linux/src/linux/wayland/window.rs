@@ -199,7 +199,11 @@ impl WaylandSurfaceState {
             }
 
             return Ok(WaylandSurfaceState::LayerShell(
-                WaylandLayerSurfaceState::new(layer_surface, options.anchor, params.bounds.size),
+                WaylandLayerSurfaceState::new(
+                    layer_surface,
+                    options.anchor,
+                    params.window_bounds.get_bounds().size,
+                ),
             ));
         }
 
@@ -211,7 +215,7 @@ impl WaylandSurfaceState {
             let positioner = build_popup_positioner(
                 globals,
                 options,
-                params.bounds.size,
+                params.window_bounds.get_bounds().size,
                 parent.window_geometry(),
             );
 
@@ -600,7 +604,7 @@ impl WaylandWindowState {
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
     ) -> anyhow::Result<Self> {
-        let mut bounds = options.bounds;
+        let mut bounds = options.window_bounds.get_bounds();
         if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
             // Zero is a protocol request for layer-shell, but not a valid drawable dimension.
             bounds.size = bounds
@@ -1927,7 +1931,26 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
-    fn request_attention(&self) {}
+    fn request_attention(&self) {
+        let state = self.borrow();
+        if state.active {
+            return;
+        }
+        // A token asked for with no press's serial, as `activate` does when there was
+        // none: KWin and Mutter then mark the window as demanding attention instead of
+        // giving it focus. A serial from a recent press could let it take focus away from
+        // where the user is typing.
+        if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
+        {
+            let token = activation.get_activation_token(
+                &state.globals.qh,
+                PendingActivation::Window(state.surface.id()),
+            );
+            token.set_app_id(app_id);
+            token.set_surface(&state.surface);
+            token.commit();
+        }
+    }
 
     fn is_active(&self) -> bool {
         self.borrow().active

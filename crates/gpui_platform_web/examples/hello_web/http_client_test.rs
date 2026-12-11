@@ -32,13 +32,13 @@ pub async fn test_worker_fetch(url: String) -> Result<(), JsValue> {
             let mut bytes = Vec::new();
             response.body_mut().read_to_end(&mut bytes).await?;
             anyhow::ensure!(bytes.len() == 32768 * 3, "response did not reach EOF");
-            for (index, chunk) in bytes.chunks_exact(3).enumerate() {
+            for (index, chunk) in bytes.as_chunks::<3>().0.iter().enumerate() {
                 let expected = [
                     (index % 251) as u8,
                     (index % 239) as u8,
                     (index % 227) as u8,
                 ];
-                anyhow::ensure!(chunk == expected, "response chunks must remain ordered");
+                anyhow::ensure!(*chunk == expected, "response chunks must remain ordered");
             }
             anyhow::Ok(())
         })

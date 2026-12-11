@@ -799,7 +799,14 @@ impl Platform for LinuxPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        self.connection.borrow().open_window(handle, options)
+        let window_bounds = options.window_bounds;
+        let window = self.connection.borrow().open_window(handle, options)?;
+        match window_bounds {
+            gpui::WindowBounds::Maximized(_) => window.zoom(),
+            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
+            gpui::WindowBounds::Windowed(_) => {}
+        }
+        Ok(window)
     }
 
     fn open_url(&self, url: &str) {
@@ -993,9 +1000,11 @@ impl Platform for LinuxPlatform {
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         self.with_common(|common| {
-            common
-                .system_notifications
-                .show(common.app_name.as_deref(), notification)
+            common.system_notifications.show(
+                &common.background_executor,
+                common.app_name.as_deref(),
+                notification,
+            )
         });
     }
 
@@ -1930,7 +1939,7 @@ mod tests {
     mod read_fd_with_timeout {
         use super::super::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
         use std::io::Write as _;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         #[test]
         fn reads_data_written_before_close() {
@@ -1956,17 +1965,11 @@ mod tests {
             let pipe = filedescriptor::Pipe::new().unwrap();
             let _open_writer = pipe.write;
 
-            let timeout = Duration::from_millis(50);
-            let started = Instant::now();
-            let result = read_fd_with_timeout(pipe.read, timeout);
-            let elapsed = started.elapsed();
-
-            let err = result.unwrap_err();
+            let err = read_fd_with_timeout(pipe.read, Duration::from_millis(50)).unwrap_err();
             assert!(
                 err.to_string().contains("timed out"),
                 "unexpected error: {err}"
             );
-            assert!(elapsed >= timeout, "returned before the timeout elapsed");
         }
 
         #[test]

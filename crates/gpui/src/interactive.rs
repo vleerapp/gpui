@@ -175,7 +175,7 @@ impl MouseDownEvent {
     pub fn is_focusing(&self) -> bool {
         match self.button {
             MouseButton::Left => true,
-            _ => false,
+            MouseButton::Right | MouseButton::Middle | MouseButton::Navigate(_) => false,
         }
     }
 }
@@ -210,7 +210,7 @@ impl MouseUpEvent {
     pub fn is_focusing(&self) -> bool {
         match self.button {
             MouseButton::Left => true,
-            _ => false,
+            MouseButton::Right | MouseButton::Middle | MouseButton::Navigate(_) => false,
         }
     }
 }
@@ -736,11 +736,31 @@ pub struct FileDragPaths(SmallVec<[(PathBuf, bool); 2]>);
 
 impl FileDragPaths {
     /// Creates a native file-drag payload from paths paired with whether each path is a directory.
+    ///
+    /// Relative paths are resolved against the current working directory, because the
+    /// application receiving the drop would resolve them against its own. Paths that can't be
+    /// resolved, such as empty ones, are left out.
     pub fn new(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Self {
-        Self(entries.into_iter().collect())
+        Self(
+            entries
+                .into_iter()
+                .filter_map(|(path, is_directory)| {
+                    if path.is_absolute() {
+                        return Some((path, is_directory));
+                    }
+                    match std::path::absolute(&path) {
+                        Ok(path) => Some((path, is_directory)),
+                        Err(error) => {
+                            log::warn!("left out file drag path {path:?}: {error}");
+                            None
+                        }
+                    }
+                })
+                .collect(),
+        )
     }
 
-    /// The dragged paths, each paired with whether it is a directory.
+    /// The dragged paths, each paired with whether it is a directory. Every path is absolute.
     pub fn entries(&self) -> &[(PathBuf, bool)] {
         &self.0
     }
@@ -890,7 +910,20 @@ impl PlatformInput {
     pub fn touch_event(&self) -> Option<&TouchEvent> {
         match self {
             PlatformInput::Touch(event) => Some(event),
-            _ => None,
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_)
+            | PlatformInput::MouseDown(_)
+            | PlatformInput::MouseUp(_)
+            | PlatformInput::MousePressure(_)
+            | PlatformInput::MouseMove(_)
+            | PlatformInput::MouseExited(_)
+            | PlatformInput::Scroll(_)
+            | PlatformInput::Pinch(_)
+            | PlatformInput::LongPress(_)
+            | PlatformInput::TouchDrag(_)
+            | PlatformInput::BackGesture(_)
+            | PlatformInput::FileDrop(_) => None,
         }
     }
 }

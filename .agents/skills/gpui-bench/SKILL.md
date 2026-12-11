@@ -169,6 +169,7 @@ Register benchmark functions with `gpui::bench_group!` and `gpui::bench_main!` (
 | unset (default) | wall time | every counter the machine supports (below) |
 | `instructions` | process-wide retired instructions; fails fast if counters are unavailable | the rest, plus wall time |
 | `foreground-instructions` | the benchmark thread's retired instructions; fails fast if unavailable | the rest, plus wall time |
+| `cycles` / `foreground-cycles` | CPU cycles for the process or the benchmark thread; noisier than instructions, but the best primary on Windows | the rest, plus wall time |
 | `allocations` | process-wide heap allocations; fails fast without `CountingAllocator` | the rest, plus wall time |
 | `foreground-allocations` | the benchmark thread's heap allocations, without background workers' timing noise; fails fast without `CountingAllocator` | the rest, plus wall time |
 | `wall-time` | wall time | nothing; no counters are opened |
@@ -178,7 +179,7 @@ For a CI gate on frame cost prefer `foreground-instructions`: it excludes backgr
 Default secondaries, each skipped with a one-time note when unavailable:
 
 - **instructions** (process-wide) and **foreground instructions** (the benchmark thread only, where GPUI polls tasks, lays out, paints, and submits). Near-deterministic, so a ~0.1% spread is typical and small regressions are detectable. Blind to waits, memory stalls, and GPU shader work. Their ratio, **foreground share of instructions**, shows work moving between the foreground and background threads even when the total is flat; with a headless renderer it also exposes driver-thread submission work (about 7% of a small Metal frame).
-- **cycles** and **IPC** (`instructions / cycles`). Falling IPC with flat instructions means worse cache or branch behavior, not more work.
+- **cycles**, **foreground cycles**, and **IPC** (`instructions / cycles`). Falling IPC with flat instructions means worse cache or branch behavior, not more work.
 - **branch misses** and **cache misses** (last-level), for diagnosing an IPC drop. Linux only.
 - **foreground context switches**: voluntary switches on the benchmark thread per iteration, i.e. how many times a frame blocked on a lock, channel, or fence. This is the metric that catches the waits instructions cannot see. Linux only.
 - **page faults**: minor faults per iteration, a privilege-free proxy for fresh memory touched.
@@ -186,7 +187,7 @@ Default secondaries, each skipped with a one-time note when unavailable:
 
 Run one benchmark process per machine at a time. Hardware counters are per task, so instruction counts stay correct next to a concurrent `cargo bench`, but wall time, IPC, and cache misses share the hardware and degrade, and two processes requesting counters can exceed a core's counter slots, at which point the kernel multiplexes and the counts become scaled estimates (a warning is printed once). Within one process, benchmarks already run sequentially; process-wide counters can still attribute a previous benchmark's trailing background work to the next benchmark's first sample, which the foreground-thread metrics are immune to.
 
-Platform support: on Linux, hardware counters come from `perf_event_open` and need `CAP_PERFMON` or `/proc/sys/kernel/perf_event_paranoid` at 2 or below; Docker's default seccomp profile and many cloud VMs block it, and the default mode then reports wall time plus the `getrusage` metrics. On Apple Silicon, instructions and cycles (both scopes) come from `proc_pid_rusage` and `thread_selfcounts` with no privileges; Intel Macs have no source. Criterion baselines are keyed by benchmark id, not measurement, so use distinct `--save-baseline` names when switching the primary on one machine.
+Platform support: on Linux, hardware counters come from `perf_event_open` and need `CAP_PERFMON` or `/proc/sys/kernel/perf_event_paranoid` at 2 or below; Docker's default seccomp profile and many cloud VMs block it, and the default mode then reports wall time plus the `getrusage` metrics. On Apple Silicon, instructions and cycles (both scopes) come from `proc_pid_rusage` and `thread_selfcounts` with no privileges; Intel Macs have no source. On Windows, only cycles (both scopes) are available, from `QueryProcessCycleTime` and `QueryThreadCycleTime` with no privileges. They count user and kernel mode and leave out time the thread was descheduled, so `foreground-cycles` is steadier than wall time, but clock speed and cache behavior still move it, and it can't resolve the sub-percent changes that instructions can. Don't compare Windows cycles with other platforms'. Criterion baselines are keyed by benchmark id, not measurement, so use distinct `--save-baseline` names when switching the primary on one machine.
 
 Never present instructions alone for a latency claim; pair them with wall time and the frame metrics from the same run. Other Criterion measurements plug in with `criterion_group!` and `config = Criterion::default().with_measurement(gpui::BenchMeasurement::new(primary).with_secondary("name", other))`.
 

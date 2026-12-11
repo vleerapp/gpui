@@ -92,7 +92,7 @@ scap = { workspace = true, optional = true }
 
 # Wayland
 calloop-wayland-source = { version = "0.4.2", optional = true }
-filedescriptor = { version = "0.8.2", optional = true }
+filedescriptor = { version = "0.8.3", optional = true }
 wayland-backend = { version = "0.3.17", features = [
     "client_system",
     "dlopen",

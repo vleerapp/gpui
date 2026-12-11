@@ -1028,13 +1028,21 @@ impl Hash for dyn AsCacheKeyRef + '_ {
 
 impl AsCacheKeyRef for CacheKey {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
+        let Self {
+            text,
+            font_size,
+            runs,
+            wrap_width,
+            max_lines,
+            force_width,
+        } = self;
         CacheKeyRef {
-            text: &self.text,
-            font_size: self.font_size,
-            runs: self.runs.as_slice(),
-            wrap_width: self.wrap_width,
-            max_lines: self.max_lines,
-            force_width: self.force_width,
+            text,
+            font_size: *font_size,
+            runs: runs.as_slice(),
+            wrap_width: *wrap_width,
+            max_lines: *max_lines,
+            force_width: *force_width,
         }
     }
 }
@@ -1179,6 +1187,46 @@ mod tests {
             }],
             len: 0,
         }
+    }
+
+    /// A shaper can place a trailing zero-advance glyph, such as a zero-width space, a few ulps past
+    /// the line's width: cosmic-text sums word widths for the width but accumulates advances for
+    /// glyph positions. When that glyph is a wrap boundary, hit testing between the width and the
+    /// glyph used to panic (ZED-BW8, ZED-75K, ZED-81Z); it now hits the end of that row.
+    #[test]
+    fn index_for_position_past_line_width() {
+        let width = px(30.);
+        let past_width = px(30.).0.next_up();
+        let layout = WrappedLineLayout {
+            unwrapped_layout: Arc::new(LineLayout {
+                width,
+                len: "abc\u{200b}".len(),
+                ..make_layout(vec![
+                    glyph_at(0., 0),
+                    glyph_at(10., 1),
+                    glyph_at(20., 2),
+                    glyph_at(past_width, 3),
+                ])
+            }),
+            wrap_boundaries: SmallVec::from_slice(&[
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 2,
+                },
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 3,
+                },
+            ]),
+            wrap_width: Some(px(10.)),
+        };
+        let line_height = px(20.);
+        let at_width_in_second_row = point(width - px(20.), line_height + px(1.));
+
+        assert_eq!(
+            layout.index_for_position(at_width_in_second_row, line_height),
+            Err(3)
+        );
     }
 
     fn glyph_x_positions(layout: &LineLayout) -> Vec<f32> {

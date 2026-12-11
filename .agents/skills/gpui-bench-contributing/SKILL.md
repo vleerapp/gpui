@@ -50,6 +50,8 @@ report.print("  ");
 
 For exact allocation counts, install `bench_metrics::CountingAllocator` as the binary's `#[global_allocator]`.
 
+Tests that read the machine's hardware or OS counters are `#[ignore]`d, because shared CI runners make them flaky. Before trusting measurements on a new machine, run them with `cargo test -p gpui_bench_metrics --lib -- --include-ignored`; `script/gpui-bench-compare` does this before it builds. Mark new tests of that kind `#[ignore]` too.
+
 ## Comparing revisions
 
 For GPUI's own renderer and frame benchmarks in `gpui_platform`, `script/gpui-bench-compare BASELINE CANDIDATE` does steps 3 to 7 of `gpui-bench`'s before-and-after method: it builds both revisions once with the invoking checkout's benchmark code, alternates bounded runs with foreground instructions as the primary metric, and keeps raw logs and a `summary.json` under `target/gpui-bench-compare`. Narrow it with `--filter '<criterion regex>'`, and run `script/gpui-bench-compare --help` for the other options. It requires Python 3.12+ on Linux or macOS.

@@ -23,7 +23,7 @@ fn is_prime(n: u64) -> bool {
     }
     let mut i = 5;
     while i * i <= n {
-        if n % i == 0 || n % (i + 2) == 0 {
+        if n.is_multiple_of(i) || n.is_multiple_of(i + 2) {
             return false;
         }
         i += 6;
@@ -49,33 +49,29 @@ const NUM_CHUNKS: u64 = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Preset {
-    TenMillion,
-    FiftyMillion,
-    HundredMillion,
+    Ten,
+    Fifty,
+    Hundred,
 }
 
 impl Preset {
     fn label(self) -> &'static str {
         match self {
-            Preset::TenMillion => "10 M",
-            Preset::FiftyMillion => "50 M",
-            Preset::HundredMillion => "100 M",
+            Preset::Ten => "10 M",
+            Preset::Fifty => "50 M",
+            Preset::Hundred => "100 M",
         }
     }
 
     fn value(self) -> u64 {
         match self {
-            Preset::TenMillion => 10_000_000,
-            Preset::FiftyMillion => 50_000_000,
-            Preset::HundredMillion => 100_000_000,
+            Preset::Ten => 10_000_000,
+            Preset::Fifty => 50_000_000,
+            Preset::Hundred => 100_000_000,
         }
     }
 
-    const ALL: [Preset; 3] = [
-        Preset::TenMillion,
-        Preset::FiftyMillion,
-        Preset::HundredMillion,
-    ];
+    const ALL: [Preset; 3] = [Preset::Ten, Preset::Fifty, Preset::Hundred];
 }
 
 struct ChunkResult {
@@ -100,7 +96,7 @@ struct HelloWeb {
 impl HelloWeb {
     fn new(_cx: &mut Context<Self>) -> Self {
         Self {
-            selected_preset: Preset::TenMillion,
+            selected_preset: Preset::Ten,
             current_run: None,
             history: Vec::new(),
             _tasks: Vec::new(),
@@ -430,7 +426,7 @@ fn requested_backend() -> gpui_platform::WebBackendPreference {
 }
 
 thread_local! {
-    static APPLICATION: RefCell<Option<ApplicationHandle>> = RefCell::new(None);
+    static APPLICATION: RefCell<Option<ApplicationHandle>> = const { RefCell::new(None) };
 }
 
 fn main() {
