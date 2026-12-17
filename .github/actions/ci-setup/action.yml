@@ -16,11 +16,31 @@ inputs:
 runs:
   using: composite
   steps:
-    - if: runner.os != 'Windows'
-      uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
+    # Caches saved by pull requests and the merge queue are only visible to
+    # their own branch, so only the daily workflow on main saves the registry,
+    # and every other run restores it. Rustup installs the pinned toolchain
+    # from rust-toolchain.toml on first use, which is about as fast as
+    # restoring it from a cache.
+    - name: Cache the Cargo registry
+      if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        cache: rust
-        path: ~/.rustup
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-registry-${{ runner.os }}-
+    - name: Restore the Cargo registry
+      if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-registry-${{ runner.os }}-
     - name: Apply CI Cargo settings to the clean checkout
       shell: bash
       run: cat .cargo/ci-config.toml >> .cargo/config.toml

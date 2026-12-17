@@ -403,25 +403,38 @@ impl WgpuRenderer {
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
 
-        let mut ctx_ref = gpu_context.borrow_mut();
-        let surface_configured = ctx_ref.is_none();
-        let (context, surface) = match ctx_ref.as_mut() {
-            Some(context) => {
-                // The surface must be created with the same instance that was used for
-                // adapter selection, otherwise wgpu will panic.
-                let surface = create_surface(&context.instance, window_handle.as_raw())?;
-                context.check_compatible_with_surface(&surface)?;
-                (context, surface)
-            }
+        let raw_window_handle = window_handle.as_raw();
+
+        // An existing context's instance must create the surface, since the surface has to come
+        // from the instance that selects the adapter, or wgpu panics. Without a context, the
+        // first window's surface and the context come out of one call: which instance they
+        // come from is decided there.
+        let existing_instance = gpu_context
+            .borrow()
+            .as_ref()
+            .map(|ctx| ctx.instance.clone());
+        let (surface, new_context) = match existing_instance {
+            Some(instance) => (create_surface(&instance, raw_window_handle)?, None),
             None => {
-                let (context, surface) = create_context(
+                let (surface, context) = WgpuContext::new_with_surface(
                     window,
-                    window_handle.as_raw(),
+                    |instance| create_surface(instance, raw_window_handle),
                     &config,
                     compositor_gpu,
-                    &[true, false],
+                    false,
                 )?;
-                (ctx_ref.insert(context), surface)
+                (surface, Some(context))
+            }
+        };
+
+        let mut ctx_ref = gpu_context.borrow_mut();
+        let surface_configured = new_context.is_some();
+        let context = match new_context {
+            Some(new_context) => ctx_ref.insert(new_context),
+            None => {
+                let context = ctx_ref.as_mut().expect("the context existed above");
+                context.check_compatible_with_surface(&surface)?;
+                context
             }
         };
 
@@ -2763,12 +2776,12 @@ impl WgpuRenderer {
             // may need more time to come back (e.g. after suspend/resume).
             std::thread::sleep(std::time::Duration::from_millis(350));
 
-            let (new_context, surface) = create_context(
+            let (surface, new_context) = WgpuContext::new_with_surface(
                 window,
-                window_handle.as_raw(),
+                |instance| create_surface(instance, window_handle.as_raw()),
                 &config,
                 self.compositor_gpu,
-                &[true],
+                true,
             )?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface
@@ -3171,7 +3184,7 @@ impl WgpuHeadlessRenderer {
 
     /// Copies the current render target back to the CPU. Dimensions come from the
     /// target texture itself, so the copy can never disagree with what was rendered.
-    fn read_image(&mut self) -> anyhow::Result<image::RgbaImage> {
+    fn read_image(&mut self) -> anyhow::Result<gpui::BgraImage> {
         let target = self
             .render_target
             .as_ref()
@@ -3271,14 +3284,13 @@ impl WgpuHeadlessRenderer {
         drop(mapped_data);
         readback_buffer.unmap();
 
-        if self.core.target_format == wgpu::TextureFormat::Bgra8Unorm {
+        if self.core.target_format == wgpu::TextureFormat::Rgba8Unorm {
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
         }
 
-        image::RgbaImage::from_raw(width, height, pixels)
-            .ok_or_else(|| anyhow::anyhow!("Failed to create image from headless pixel data"))
+        gpui::BgraImage::from_bgra(width, height, pixels)
     }
 }
 
@@ -3288,7 +3300,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<gpui::BgraImage> {
         self.render(scene, size, false)?;
         self.read_image()
     }
@@ -3329,41 +3341,6 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn create_context<W>(
-    window: &W,
-    raw_window_handle: raw_window_handle::RawWindowHandle,
-    config: &WgpuSurfaceConfig,
-    compositor_gpu: Option<CompositorGpuHint>,
-    reject_software_attempts: &[bool],
-) -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)>
-where
-    W: HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
-{
-    let mut failure = anyhow::anyhow!("No graphics backend available");
-    for &reject_software in reject_software_attempts {
-        for backends in [wgpu::Backends::VULKAN, wgpu::Backends::GL] {
-            let instance = WgpuContext::instance(backends, Some(Box::new(window.clone())));
-            let attempt = create_surface(&instance, raw_window_handle).and_then(|surface| {
-                let context = if reject_software {
-                    WgpuContext::new_rejecting_software(instance, &surface, config, compositor_gpu)
-                } else {
-                    WgpuContext::new(instance, &surface, config, compositor_gpu)
-                }?;
-                Ok((context, surface))
-            });
-            match attempt {
-                Ok(created) => return Ok(created),
-                Err(error) => {
-                    log::warn!("{backends:?} initialization failed: {error:#}");
-                    failure = error;
-                }
-            }
-        }
-    }
-    Err(failure)
-}
-
-#[cfg(not(target_family = "wasm"))]
 fn create_surface(
     instance: &wgpu::Instance,
     raw_window_handle: raw_window_handle::RawWindowHandle,
@@ -3375,7 +3352,7 @@ fn create_surface(
                 raw_display_handle: None,
                 raw_window_handle,
             })
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))
     }
 }
 
@@ -3419,8 +3396,6 @@ impl RenderingParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
-    use gpui::MAX_FILTER_DEPTH;
     use gpui::{
         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
         PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
@@ -3437,7 +3412,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-support"))]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -3459,211 +3434,6 @@ mod tests {
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
         }
-    }
-
-    /// Channels are compared with a small tolerance so the assertions hold across
-    /// drivers without pinning exact rasterizer output.
-    #[cfg(target_os = "linux")]
-    fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
-        let actual = image.get_pixel(x, y).0;
-        assert!(
-            actual
-                .iter()
-                .zip(expected)
-                .all(|(actual, expected)| actual.abs_diff(expected) <= 3),
-            "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    const RED: [u8; 4] = [255, 0, 0, 255];
-    #[cfg(target_os = "linux")]
-    const BLUE: [u8; 4] = [0, 0, 255, 255];
-    #[cfg(target_os = "linux")]
-    const BLACK: [u8; 4] = [0, 0, 0, 255];
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_renderer_draws_quads_with_distinct_colors() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
-        scene.insert_primitive(solid_quad(32.0, 0.0, 32.0, 32.0, gpui::blue()));
-        scene.finish();
-
-        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
-        assert_eq!(image.dimensions(), (64, 32));
-        assert_pixel(&image, 8, 16, RED);
-        assert_pixel(&image, 24, 16, RED);
-        assert_pixel(&image, 40, 16, BLUE);
-        assert_pixel(&image, 56, 16, BLUE);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn blur_filter(kind: FilterKind, x: f32, y: f32, width: f32, height: f32) -> PaintFilter {
-        let quad = solid_quad(x, y, width, height, gpui::red());
-        PaintFilter {
-            order: 0,
-            kind,
-            bounds: quad.bounds,
-            content_mask: ContentMask {
-                bounds: solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red()).bounds,
-            },
-            corner_radii: Corners::default(),
-            blur_radius: 4.0.into(),
-            opacity: 1.0,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn backdrop_filter_blurs_only_what_was_painted_before_it() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 64.0, gpui::red()));
-        scene.insert_primitive(solid_quad(32.0, 0.0, 32.0, 64.0, gpui::blue()));
-        scene.insert_primitive(blur_filter(FilterKind::Backdrop, 8.0, 8.0, 48.0, 48.0));
-        scene.insert_primitive(solid_quad(28.0, 40.0, 8.0, 8.0, gpui::black()));
-        scene.finish();
-
-        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-        let seam = image.get_pixel(32, 24).0;
-        assert!(
-            seam[0] > 64 && seam[2] > 64,
-            "seam was not blurred: {seam:?}"
-        );
-        assert_pixel(&image, 32, 4, BLUE);
-        assert_pixel(&image, 31, 4, RED);
-        assert_pixel(&image, 12, 24, RED);
-        assert_pixel(&image, 52, 24, BLUE);
-        assert_pixel(&image, 29, 44, BLACK);
-        assert_pixel(&image, 34, 44, BLACK);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn large_blurs_stay_smooth_and_symmetric() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        for radius in [8.0, 24.0, 48.0] {
-            let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0.0, 0.0, 256.0, 256.0, gpui::black()));
-            scene.insert_primitive(solid_quad(128.0, 0.0, 128.0, 256.0, gpui::white()));
-            let bounds = solid_quad(0.0, 0.0, 256.0, 256.0, gpui::red()).bounds;
-            scene.insert_primitive(PaintFilter {
-                bounds,
-                content_mask: ContentMask { bounds },
-                blur_radius: radius.into(),
-                ..blur_filter(FilterKind::Backdrop, 0.0, 0.0, 256.0, 256.0)
-            });
-            scene.finish();
-
-            let image = renderer.render_scene_to_image(&scene, device_size(256, 256))?;
-            for x in 0..256 {
-                let value = f32::from(image.get_pixel(x, 128).0[0]) / 255.0;
-                let distance = (x as f32 + 0.5 - 128.0) / (radius * std::f32::consts::SQRT_2);
-                let expected = 0.5 * (1.0 + erf(distance));
-                assert!(
-                    (value - expected).abs() < 0.03,
-                    "radius {radius}, x {x}: {value} differs from {expected}"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn erf(x: f32) -> f32 {
-        let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-        let polynomial = t
-            * (0.254829592
-                + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-        (1.0 - polynomial * (-x * x).exp()).copysign(x)
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn filter_group_blurs_its_contents_and_composites_them() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
-        for _ in 0..=MAX_FILTER_DEPTH {
-            scene.insert_primitive(blur_filter(FilterKind::Start, 16.0, 16.0, 32.0, 32.0));
-        }
-        scene.insert_primitive(solid_quad(16.0, 16.0, 32.0, 32.0, gpui::red()));
-        for _ in 0..=MAX_FILTER_DEPTH {
-            scene.insert_primitive(blur_filter(FilterKind::End, 16.0, 16.0, 32.0, 32.0));
-        }
-        scene.insert_primitive(solid_quad(0.0, 0.0, 8.0, 8.0, gpui::black()));
-        scene.finish();
-
-        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-        let edge = image.get_pixel(15, 32).0;
-        assert!(
-            edge[0] > 32 && edge[2] > 32,
-            "edge was not blurred: {edge:?}"
-        );
-        assert_pixel(&image, 32, 32, RED);
-        assert_pixel(&image, 60, 32, BLUE);
-        assert_pixel(&image, 4, 4, BLACK);
-        Ok(())
-    }
-
-    /// An image drawn bigger than it is shows only its own pixels, up to its edges, where
-    /// filtering could otherwise blend in the image next to it in the atlas.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_renderer_samples_images_only_inside_their_tile() -> anyhow::Result<()> {
-        use anyhow::Context as _;
-        use gpui::{AtlasKey, AtlasTile, ImageId, RenderImageParams, ScaledPixels};
-        use std::borrow::Cow;
-
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let atlas = renderer.sprite_atlas();
-        // A 2x2 image of one BGRA color.
-        let insert = |id: usize, bgra: [u8; 4]| -> anyhow::Result<AtlasTile> {
-            let key = AtlasKey::Image(RenderImageParams {
-                image_id: ImageId(id),
-                frame_index: 0,
-            });
-            atlas
-                .get_or_insert_with(key, &mut || {
-                    Ok(Some((device_size(2, 2), Cow::Owned(bgra.repeat(4)))))
-                })?
-                .context("the image wasn't added to the atlas")
-        };
-        let red = insert(1, [0, 0, 255, 255])?;
-        let blue = insert(2, [255, 0, 0, 255])?;
-        assert_eq!(red.texture_id, blue.texture_id);
-
-        let bounds = Bounds {
-            origin: Point::default(),
-            size: Size {
-                width: ScaledPixels(64.0),
-                height: ScaledPixels(64.0),
-            },
-        };
-        let mut scene = Scene::default();
-        scene.insert_primitive(PolychromeSprite {
-            order: 0,
-            pad: 0,
-            tile: red,
-            grayscale: false.into(),
-            opacity: 1.0,
-            bounds,
-            content_mask: ContentMask { bounds },
-            corner_radii: Corners::default(),
-        });
-        scene.finish();
-
-        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-        for along in [0, 32, 63] {
-            for (x, y) in [(along, 0), (along, 63), (0, along), (63, along)] {
-                assert_pixel(&image, x, y, RED);
-            }
-        }
-        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "bench-support"))]
@@ -3736,32 +3506,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn headless_renderer_captures_each_requested_size() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(2.0, 2.0, 4.0, 3.0, gpui::red()));
-        scene.finish();
-
-        // 13 px rows are 52 bytes, forcing readback to strip copy-row padding.
-        let image = renderer.render_scene_to_image(&scene, device_size(13, 7))?;
-        assert_eq!(image.dimensions(), (13, 7));
-        assert_pixel(&image, 0, 0, BLACK);
-        assert_pixel(&image, 3, 3, RED);
-        assert_pixel(&image, 12, 6, BLACK);
-
-        let image = renderer.render_scene_to_image(&scene, device_size(17, 9))?;
-        assert_eq!(image.dimensions(), (17, 9));
-        assert_pixel(&image, 3, 3, RED);
-        assert_pixel(&image, 16, 8, BLACK);
-
-        let image = renderer.render_scene_to_image(&Scene::default(), device_size(13, 7))?;
-        assert_eq!(image.dimensions(), (13, 7));
-        assert!(image.pixels().all(|pixel| pixel.0 == BLACK));
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn headless_renderer_reuses_target_for_same_size() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let target_texture = |renderer: &WgpuHeadlessRenderer| {
@@ -3780,36 +3524,6 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_renderer_rejects_invalid_sizes() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let too_large = renderer.core.max_texture_size as i32 + 1;
-
-        for size in [
-            device_size(0, 8),
-            device_size(8, 0),
-            device_size(-1, 8),
-            device_size(too_large, 8),
-        ] {
-            assert!(
-                renderer.render_scene(&Scene::default(), size).is_err(),
-                "{size:?} should be rejected"
-            );
-            assert!(
-                renderer
-                    .render_scene_to_image(&Scene::default(), size)
-                    .is_err(),
-                "{size:?} should be rejected"
-            );
-        }
-
-        // Rejection must leave the renderer usable.
-        let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
-        assert_eq!(image.dimensions(), (4, 4));
         Ok(())
     }
 

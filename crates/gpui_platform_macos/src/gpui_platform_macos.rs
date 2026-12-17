@@ -12,10 +12,7 @@ mod pasteboard;
 mod quick_look;
 mod system_notifications;
 
-#[cfg(feature = "screen-capture")]
-mod screen_capture;
-
-use gpui_platform_apple::metal_renderer as renderer;
+use gpui_renderer_metal as renderer;
 
 /// The CoreText text system, for code that needs one without a [`MacPlatform`], which can only
 /// be created on the main thread.
@@ -23,10 +20,10 @@ use gpui_platform_apple::metal_renderer as renderer;
 pub use gpui_platform_apple::AppleTextSystem;
 
 pub mod metal_renderer {
-    pub use gpui_platform_apple::metal_renderer::SurfaceBounds;
+    pub use gpui_renderer_metal::SurfaceBounds;
 
     #[cfg(any(test, feature = "headless-renderer"))]
-    pub use gpui_platform_apple::metal_renderer::MetalHeadlessRenderer;
+    pub use gpui_renderer_metal::MetalHeadlessRenderer;
 }
 
 mod platform;
@@ -48,6 +45,9 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use pasteboard::TestPasteboard;
 pub use platform::MacPlatform;
 
 trait BoolExt {
@@ -83,8 +83,8 @@ impl NSStringExt for *mut AnyObject {
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 struct NSRange {
-    pub location: NSUInteger,
-    pub length: NSUInteger,
+    location: NSUInteger,
+    length: NSUInteger,
 }
 
 impl NSRange {

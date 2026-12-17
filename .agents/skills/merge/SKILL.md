@@ -69,9 +69,10 @@ Below, `<upstream>` and `<push-remote>` stand for the names you found.
 5. A PR should be about one thing (`CONTRIBUTING.md`). Stop if the change
    mixes unrelated features or refactoring, and suggest how to split it.
 6. If applications using GPUI could notice the change (see the top of
-   `RELEASE_NOTES.md`), make sure it adds an entry under **Unreleased**. Write
-   one from the diff if it's missing and commit it with the change. Once the PR
-   is open, link it from the entry and push that too.
+   `release_notes/README.md`), make sure it adds a fragment with any nontrivial
+   migration steps. Write one from the diff if it's missing. Run
+   `./script/release-notes check` and commit the fragment with the change.
+   The release command adds the PR link.
 
 ## 4. Branch and rebase
 
@@ -122,8 +123,9 @@ Follow `CONTRIBUTING.md` and `.github/pull_request_template.md`.
   keep it and update it only where the change has moved on. Add `Closes #N` for
   each resolved issue. Public API changes must link the prior discussion.
 - **Testing:** list the checks you actually ran, the platforms and display
-  backends they ran on, and any gaps. Visual changes need screenshots or a
-  video; stop and ask the user for them if none were provided.
+  backends they ran on, and any gaps. For visual changes, include screenshots
+  or a video if available. Otherwise, ask the user to attach them to the PR
+  and continue without waiting for a reply.
 - **Self-review:** tick a box only after the user has confirmed it. Leave it
   unticked otherwise.
 - If the user isn't a GPUI maintainer, confirm the CLA is signed and that

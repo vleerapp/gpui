@@ -934,13 +934,13 @@ impl D3D11Renderer {
     /// the window need never be shown or visible (the macOS headless path
     /// goes through MetalRenderer; this is the Windows analogue). Draws into
     /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
-    /// texture, maps it, and converts BGRA to RGBA.
+    /// texture, and reads back its BGRA pixels.
     #[cfg(feature = "test-support")]
     pub fn render_to_image(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
-    ) -> Result<image::RgbaImage> {
+    ) -> Result<gpui::BgraImage> {
         // A pending device-lost recovery (`skip_draws`) leaves the atlas holding
         // tile references from the previous device; drawing before the forced
         // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
@@ -949,12 +949,15 @@ impl D3D11Renderer {
             "render_to_image unavailable while recovering from a lost device"
         );
         self.render(scene, clear_color(background_appearance))?;
-        self.read_render_target()
+        self.read_render_target(background_appearance)
     }
 
-    /// Copies the render target into a CPU-readable texture and returns it as RGBA.
+    /// Copies the render target into a CPU-readable texture and returns it as BGRA.
     #[cfg(any(test, feature = "headless-renderer"))]
-    pub(crate) fn read_render_target(&self) -> Result<image::RgbaImage> {
+    pub(crate) fn read_render_target(
+        &self,
+        background: WindowBackgroundAppearance,
+    ) -> Result<gpui::BgraImage> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let device = &devices.device;
         let context = &devices.device_context;
@@ -1005,12 +1008,11 @@ impl D3D11Renderer {
             }
             context.Unmap(&staging, 0);
         }
-        // The render target is BGRA; image::RgbaImage expects RGBA.
-        for px in pixels.chunks_exact_mut(4) {
-            px.swap(0, 2);
+        if background == WindowBackgroundAppearance::Opaque {
+            gpui::BgraImage::from_bgra(width, height, pixels)
+        } else {
+            gpui::BgraImage::from_premultiplied_bgra(width, height, pixels)
         }
-        image::RgbaImage::from_raw(width, height, pixels)
-            .context("Failed to build RgbaImage from staging readback")
     }
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
@@ -1455,7 +1457,7 @@ impl DirectXResources {
 }
 
 impl DirectXRenderPipelines {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device) -> Result<Self> {
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
@@ -1585,7 +1587,7 @@ impl FilterTarget {
 }
 
 impl DirectComposition {
-    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
@@ -1597,7 +1599,7 @@ impl DirectComposition {
         })
     }
 
-    pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+    fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
             self.comp_target.SetRoot(&self.comp_visual)?;
@@ -1608,7 +1610,7 @@ impl DirectComposition {
 }
 
 impl DirectXGlobalElements {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
 

@@ -23,8 +23,9 @@ rustup default stable
   the Metal shader tools.
 - [Windows](./platforms/windows.md#system-dependencies): Install the MSVC C++
   build tools and Windows SDK for the Rust MSVC toolchain.
-- [Linux](./platforms/linux.md#system-dependencies): Install the native
-  development packages for your backend and a graphics driver.
+- [Linux](./platforms/linux.md#system-dependencies) and
+  [FreeBSD](./platforms/linux.md#freebsd): Install the native development
+  packages for your backend and a graphics driver.
 
 ## Add the crates {#add-the-crates}
 
@@ -50,11 +51,10 @@ If you target one OS, enable only the features you need:
 | macOS   | `font-kit`                | Required to draw text glyphs. |
 | Windows | None                      | Uses Win32 and DirectWrite.   |
 | Linux   | `wayland`, `x11`, or both | Required for visible windows. |
+| FreeBSD | `wayland`, `x11`, or both | Required for visible windows. |
 
 Optional features:
 
-- `screen-capture` enables GPUI's screen capture API and the platform
-  implementation where available.
 - `inspector` enables GPUI's element inspector.
 - `test-support` enables GPUI's testing APIs.
 

@@ -1,0 +1,1 @@
+gpui: `Primitive`, `PrimitiveBatch` and `Style` gained filter variants and fields. Custom renderers must handle `PrimitiveBatch::Filter`, and code building these types exhaustively must include the new members.

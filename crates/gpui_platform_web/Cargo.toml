@@ -6,6 +6,9 @@ edition.workspace = true
 license = "Apache-2.0"
 description = "The web platform backend for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "web", "wasm", "webassembly"]
+categories = ["gui", "wasm"]
 readme = "README.md"
 autoexamples = false
 
@@ -79,6 +82,7 @@ web-sys = { workspace = true, features = [
     "Navigator",
     "OffscreenCanvas",
     "OffscreenCanvasRenderingContext2d",
+    "Performance",
     "PointerEvent",
     "ReadableStream",
     "ReadableStreamDefaultReader",
@@ -104,6 +108,7 @@ web-sys = { workspace = true, features = [
 
 [dev-dependencies]
 anyhow.workspace = true
+futures.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
 smallvec.workspace = true

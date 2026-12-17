@@ -8,13 +8,13 @@
 
 ## What is GPUI?
 
-GPUI is a GPU-accelerated UI framework for Rust from the creators of [Zed](https://zed.dev) and [Delta](https://delta.dev). It runs natively on macOS, Windows, Linux, and in the browser via WebAssembly (with experimental iOS support), and is free and open source under Apache-2.0.
+GPUI is a GPU-accelerated UI framework for Rust from the creators of [Zed](https://zed.dev) and [Delta](https://delta.dev). It runs natively on macOS, Windows, Linux, and FreeBSD, and in the browser via WebAssembly. iOS support is experimental. GPUI is free and open source under Apache-2.0.
 
 ## Pre-1.0 Status
 
 GPUI is pre-1.0 and evolves actively alongside Zed and Delta, so releases can include breaking API changes.
 
-**Rust version:** GPUI makes no guarantees about a minimum supported Rust version (MSRV) and tracks the latest stable release (`rustup update stable`).
+**Rust version:** GPUI makes no guarantees about a minimum supported Rust version (MSRV) and tracks the latest stable release (`rustup update stable`). [Multithreaded web builds](https://gpui.rs/docs/platforms/web/), the default on web, require nightly Rust.
 
 ## Design Goals
 
@@ -22,6 +22,20 @@ GPUI is pre-1.0 and evolves actively alongside Zed and Delta, so releases can in
 * **Familiar layout & styling:** Flexbox layout alongside spacing, colors, borders, and hover states written as Rust method calls that read like Tailwind classes.
 * **Declarative views, explicit state:** Views build element trees from state like React, without a Virtual DOM or hooks: update a plain Rust struct, call `cx.notify()`, and GPUI draws the next frame.
 * **Proven in production:** Powers [Zed](https://zed.dev) and [Delta](https://delta.dev) every millisecond across desktop and the web.
+
+## Start a desktop app
+
+Install the [system dependencies](https://gpui.rs/docs/installation/#system-dependencies) for your OS, then run:
+
+```sh
+cargo new my-app
+cd my-app
+cargo add gpui gpui_platform --features gpui_platform/font-kit,gpui_platform/wayland,gpui_platform/x11
+```
+
+`gpui` provides the UI types. [`gpui_platform`](https://crates.io/crates/gpui_platform) connects them to your OS. Upgrade both crates together.
+
+To open a window, replace `src/main.rs` with the [quick start example](https://gpui.rs/docs/#write-main) and run `cargo run`.
 
 ## Docs
 
@@ -44,14 +58,16 @@ calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee
 # fails but eglGetError reports EGL_SUCCESS, which some drivers do. Not upstream.
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
 
-# Windows with the `screen-capture` feature: fixes monitor names in the screen
-# capture source list. Upstream fixed this in windows-capture 2.x
-# (NiiightmareXD/windows-capture#148), but scap still depends on 1.x.
+# Windows with the `screen-capture` feature, GPUI 0.3.0 and earlier only: fixes
+# monitor names in the screen capture source list. Upstream fixed this in
+# windows-capture 2.x (NiiightmareXD/windows-capture#148), but scap still depends
+# on 1.x. Later GPUI versions don't include screen capture.
 windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
 
-# Web with the `multithreaded` feature: silences wasm-bindgen's "using deprecated
-# parameters for the initialization function" warning that each worker thread
-# logs at startup. Threads work the same without it. Not upstream.
+# Web with the `multithreaded` feature, GPUI 0.3.0 and earlier only: silences
+# wasm-bindgen's "using deprecated parameters for the initialization function"
+# warning that each worker thread logs at startup. Threads work the same without
+# it. Later GPUI versions depend on the fork directly.
 wasm_thread = { git = "https://github.com/zed-industries/wasm_thread", rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937" }
 ```
 
@@ -61,7 +77,7 @@ Before contributing or participating in community spaces, please read the **[Zed
 
 * **[Discord (`#gpui`)](https://discord.com/invite/zedindustries):** Chat with other builders and the Zed team, ask questions, and share screenshots.
 * **[GitHub Discussions](https://github.com/zed-industries/gpui/discussions):** Suggest ideas, ask architectural questions, and share projects.
-* **[Showcase & Ecosystem (`gpui.rs`)](https://gpui.rs/community):** Browse apps and community crates built with GPUI, or [add your own to awesome-gpui](https://github.com/zed-industries/awesome-gpui/blob/main/CONTRIBUTING.md).
+* **[Showcase & Ecosystem (`gpui.rs`)](https://gpui.rs/community):** Explore apps, libraries, and tools built with or for GPUI in [Awesome GPUI](https://zed-industries.github.io/awesome-gpui/) or [add your own project](https://github.com/zed-industries/awesome-gpui/blob/main/CONTRIBUTING.md).
 
 ### Contributing
 

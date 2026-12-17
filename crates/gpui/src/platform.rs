@@ -3,7 +3,7 @@ mod keyboard;
 mod keystroke;
 mod platform_info;
 
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 #[expect(missing_docs)]
 pub mod layer_shell;
 
@@ -19,44 +19,25 @@ mod test;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 mod visual_test;
 
-#[cfg(all(
-    feature = "screen-capture",
-    any(target_os = "windows", target_os = "linux", target_os = "freebsd",)
-))]
-pub mod scap_screen_capture;
-
-#[cfg(all(
-    any(target_os = "windows", target_os = "linux"),
-    feature = "screen-capture"
-))]
-pub(crate) type PlatformScreenCaptureFrame = scap::frame::Frame;
-#[cfg(not(feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame = ();
-#[cfg(all(target_os = "macos", feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame =
-    objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
-
 use crate::{
-    Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
-    DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
-    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageSource,
-    Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
-    ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
-    hash, point, px, size,
+    Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
+    BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
+    Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
+    GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
+    PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
+    ShapedGlyph, ShapedRun, SharedString, Size, SystemWindowTab, Task, TileId, Window,
+    WindowControlArea, point, px, size,
 };
+#[cfg(test)]
+use anyhow::Context as _;
+use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
-use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, feature = "headless-renderer"))]
-use image::RgbaImage;
-use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
@@ -65,7 +46,6 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
@@ -175,10 +155,10 @@ pub enum ActivationPolicy {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub(crate) use test::*;
+pub(crate) use test::{TestPlatform, TestWindow};
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream};
+pub use test::dispatcher::TestDispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
@@ -373,7 +353,16 @@ pub trait Platform: 'static {
     /// Returns the host OS and application target reported by this backend.
     fn platform_info(&self) -> PlatformInfo;
 
-    fn background_executor(&self) -> BackgroundExecutor;
+    /// GPUI derives background work from [`Self::foreground_executor`] even if this is overridden.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use foreground_executor().background_executor() instead"
+    )]
+    fn background_executor(&self) -> BackgroundExecutor {
+        self.foreground_executor().background_executor()
+    }
+
+    /// Returns the UI executor from which the app derives its background executor.
     fn foreground_executor(&self) -> ForegroundExecutor;
     fn text_system(&self) -> Arc<dyn PlatformTextSystem>;
 
@@ -394,8 +383,10 @@ pub trait Platform: 'static {
     /// Sets the initial or current activation policy. Has no effect outside macOS.
     fn set_activation_policy(&self, _policy: ActivationPolicy) {}
     fn hide(&self);
-    fn hide_other_apps(&self);
-    fn unhide_other_apps(&self);
+    /// Hides other applications on platforms that support it.
+    fn hide_other_apps(&self) {}
+    /// Shows hidden applications on platforms that support it.
+    fn unhide_other_apps(&self) {}
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>>;
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>>;
@@ -407,22 +398,6 @@ pub trait Platform: 'static {
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         None
-    }
-
-    fn is_screen_capture_supported(&self) -> bool {
-        false
-    }
-
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<anyhow::Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        let (sources_tx, sources_rx) = oneshot::channel();
-        sources_tx
-            .send(Err(anyhow::anyhow!(
-                "gpui was compiled without the screen-capture feature"
-            )))
-            .ok();
-        sources_rx
     }
 
     fn open_window(
@@ -469,16 +444,19 @@ pub trait Platform: 'static {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
-    fn can_select_mixed_files_and_dirs(&self) -> bool;
+    /// Whether a single path prompt can select both files and directories.
+    fn can_select_mixed_files_and_dirs(&self) -> bool {
+        false
+    }
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_reopen(&self, callback: Box<dyn FnMut()>);
     /// Registers the callback invoked when the system is about to sleep.
-    fn on_system_sleep(&self, callback: Box<dyn FnMut()>);
+    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
     /// Registers the callback invoked when the system resumes from sleep.
-    fn on_system_wake(&self, callback: Box<dyn FnMut()>);
+    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
 
     // Mobile platform methods. On mobile the OS owns the application
     // lifecycle: apps are backgrounded, foregrounded, and killed at the
@@ -504,12 +482,27 @@ pub trait Platform: 'static {
         None
     }
 
-    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap);
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
+    /// Installs the application's menu bar on platforms with native menus.
+    fn install_menus(&self, _menus: &[Menu], _keymap: &Keymap) {}
+
+    #[deprecated(
+        since = "0.4.0",
+        note = "use App::set_menus or implement Platform::install_menus"
+    )]
+    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
+        self.install_menus(&menus, keymap);
+    }
+
+    #[deprecated(
+        since = "0.4.0",
+        note = "menus are now stored by App; use App::get_menus"
+    )]
+    fn get_menus(&self) -> Option<Vec<Menu>> {
         None
     }
 
-    fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap);
+    /// Sets the application icon's menu on platforms that support it.
+    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
     fn perform_dock_menu_action(&self, _action: usize) {}
     fn add_recent_document(&self, _path: &Path) {}
     fn update_jump_list(
@@ -519,17 +512,21 @@ pub trait Platform: 'static {
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
         Task::ready(Vec::new())
     }
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>);
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>);
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>);
+    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {}
+    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {}
 
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
 
-    fn thermal_state(&self) -> ThermalState;
-    fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>);
+    /// Returns the system's thermal state, or [`ThermalState::Nominal`] if unavailable.
+    fn thermal_state(&self) -> ThermalState {
+        ThermalState::Nominal
+    }
+    /// Registers the callback invoked when the system's thermal state changes.
+    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>>;
 
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]
@@ -609,6 +606,9 @@ pub trait Platform: 'static {
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
 
+    /// Sets the order for choosing between representations of one clipboard image.
+    fn set_clipboard_image_preferences(&self, _preferences: crate::ClipboardImagePreferences) {}
+
     /// Reads the clipboard, resolving once its contents are available.
     ///
     /// Most platforms read synchronously and return a ready task. Platforms
@@ -651,7 +651,10 @@ pub trait Platform: 'static {
     fn delete_credentials(&self, url: &str) -> Task<Result<()>>;
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout>;
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper>;
+    #[deprecated(since = "0.4.0", note = "use keyboard_layout().mapper() instead")]
+    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+        self.keyboard_layout().mapper()
+    }
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>);
 }
 
@@ -758,42 +761,6 @@ pub enum ThermalState {
     Critical,
 }
 
-/// Metadata for a given [ScreenCaptureSource]
-#[derive(Clone)]
-pub struct SourceMetadata {
-    /// Opaque identifier of this screen.
-    pub id: u64,
-    /// Human-readable label for this source.
-    pub label: Option<SharedString>,
-    /// Whether this source is the main display.
-    pub is_main: Option<bool>,
-    /// Video resolution of this source.
-    pub resolution: Size<DevicePixels>,
-}
-
-/// A source of on-screen video content that can be captured.
-pub trait ScreenCaptureSource {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-
-    /// Start capture video from this source, invoking the given callback
-    /// with each frame.
-    fn stream(
-        &self,
-        foreground_executor: &ForegroundExecutor,
-        frame_callback: Box<dyn Fn(ScreenCaptureFrame) + Send>,
-    ) -> oneshot::Receiver<Result<Box<dyn ScreenCaptureStream>>>;
-}
-
-/// A video stream captured from a screen.
-pub trait ScreenCaptureStream {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-}
-
-/// A frame of video captured from a screen.
-pub struct ScreenCaptureFrame(pub PlatformScreenCaptureFrame);
-
 /// An opaque identifier for a hardware display
 #[derive(PartialEq, Eq, Hash, Copy, Clone)]
 pub struct DisplayId(pub(crate) u64);
@@ -820,6 +787,39 @@ impl From<DisplayId> for u64 {
 impl Debug for DisplayId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "DisplayId({})", self.0)
+    }
+}
+
+impl Bounds<Pixels> {
+    /// Generate a centered bounds for the given display or primary display if none is provided
+    pub fn centered(display_id: Option<DisplayId>, size: Size<Pixels>, cx: &App) -> Self {
+        let display = display_id
+            .and_then(|id| cx.find_display(id))
+            .or_else(|| cx.primary_display());
+
+        display
+            .map(|display| {
+                let visible_bounds = display.visible_bounds();
+                Bounds::centered_at(visible_bounds.center(), size.min(&visible_bounds.size))
+            })
+            .unwrap_or_else(|| Bounds {
+                origin: point(px(0.), px(0.)),
+                size,
+            })
+    }
+
+    /// Generate maximized bounds for the given display or primary display if none is provided
+    pub fn maximized(display_id: Option<DisplayId>, cx: &App) -> Self {
+        let display = display_id
+            .and_then(|id| cx.find_display(id))
+            .or_else(|| cx.primary_display());
+
+        display
+            .map(|display| display.bounds())
+            .unwrap_or_else(|| Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(1024.), px(768.)),
+            })
     }
 }
 
@@ -970,6 +970,8 @@ impl WindowButtonLayout {
                     "minimize" => Some(WindowButton::Minimize),
                     "maximize" => Some(WindowButton::Maximize),
                     "close" => Some(WindowButton::Close),
+                    // Valid GNOME and GTK names that GPUI doesn't draw.
+                    "appmenu" | "menu" | "icon" | "spacer" => None,
                     other => {
                         unrecognized.push(other.to_string());
                         None
@@ -1266,9 +1268,15 @@ pub enum TextInputStateChange {
 
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+    /// Returns the window's bounds; see [`crate::Window::bounds`] for what they
+    /// cover on each platform.
     fn bounds(&self) -> Bounds<Pixels>;
     fn is_maximized(&self) -> bool;
     fn window_bounds(&self) -> WindowBounds;
+    /// Returns the size of the area GPUI lays out and draws into.
+    ///
+    /// This differs from the size of [`Self::bounds`] when the bounds include a
+    /// frame, such as a native titlebar on macOS or Windows.
     fn content_size(&self) -> Size<Pixels>;
     /// Returns the visible viewport in logical pixels relative to the content origin.
     ///
@@ -1290,7 +1298,37 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn prepare_frame(&self) -> bool {
         false
     }
+    /// Requests a new size for the content area without requesting a move.
+    ///
+    /// The size has the same meaning as [`Self::content_size`].
     fn resize(&mut self, size: Size<Pixels>);
+    /// Requests new bounds (origin and size) in the same terms as
+    /// [`Self::bounds`]; see [`crate::Window::set_bounds`] for how each
+    /// platform uses `display_id`.
+    ///
+    /// Bounds updates are asynchronous on native desktop backends and subject
+    /// to platform and window-manager constraints. On backends that honor
+    /// `display_id` (macOS, Windows, and `TestWindow`), ignored when an
+    /// explicit `Some(display_id)` is not currently connected. Ignored while
+    /// the window is fullscreen (and while maximized or minimized on Windows,
+    /// or maximized on X11). Platforms that cannot position top-level windows
+    /// (such as Wayland, web, and iOS) inherit the default implementation,
+    /// which ignores the origin and `display_id` and delegates to
+    /// [`Self::resize`] when not fullscreen. That may itself be a no-op (for
+    /// example on iOS).
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
+        if self.is_fullscreen() {
+            return;
+        }
+        // `bounds` is in `Self::bounds` terms, which may include a window frame,
+        // while `resize` takes a content size, so remove the current frame insets.
+        let frame = self.bounds().size;
+        let content = self.content_size();
+        self.resize(size(
+            bounds.size.width - (frame.width - content.width),
+            bounds.size.height - (frame.height - content.height),
+        ));
+    }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
@@ -1441,12 +1479,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
 
+    fn show_window_menu(&self, _position: Point<Pixels>) {}
+
     // Linux specific methods
     fn inner_window_bounds(&self) -> WindowBounds {
         self.window_bounds()
     }
     fn request_decorations(&self, _decorations: WindowDecorations) {}
-    fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn start_window_move(&self) {}
     fn can_start_external_drag(&self) -> bool {
         false
@@ -1456,7 +1495,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn set_exclusive_zone(&self, _zone: Pixels) {}
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
     fn window_decorations(&self) -> Decorations {
@@ -1523,11 +1562,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
-    /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
+    /// Renders the given scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
     #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
+    fn render_to_image(&self, _scene: &Scene) -> Result<crate::BgraImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
 }
@@ -1535,12 +1574,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 /// A renderer for headless windows that can produce real rendered output.
 #[cfg(any(test, feature = "headless-renderer"))]
 pub trait PlatformHeadlessRenderer {
-    /// Render a scene and return the result as an RGBA image.
+    /// Render a scene and return the result as a BGRA image.
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<RgbaImage>;
+    ) -> Result<crate::BgraImage>;
 
     /// Render a scene to an offscreen target without reading the result back.
     ///
@@ -1633,7 +1672,7 @@ pub trait PlatformDispatcher: Send + Sync {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_test(&self) -> Option<&TestDispatcher> {
+    fn as_test(&self) -> Option<&test::dispatcher::TestDispatcher> {
         None
     }
 
@@ -1645,6 +1684,30 @@ pub trait PlatformDispatcher: Send + Sync {
     }
 }
 
+/// A generic family whose concrete font name is chosen by the text backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenericFontFamily {
+    /// A face with serifs.
+    Serif,
+    /// A face without serifs.
+    SansSerif,
+    /// A fixed-width face.
+    Monospace,
+    /// A handwriting or script face.
+    Cursive,
+    /// A decorative face.
+    Fantasy,
+}
+
+/// A font file and the index of the selected face within it.
+#[derive(Clone)]
+pub struct FontData {
+    /// Complete font bytes, shared across consumers and faces of a collection.
+    pub data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    /// Zero for a standalone font.
+    pub index: u32,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
@@ -1654,11 +1717,32 @@ pub trait PlatformTextSystem: Send + Sync {
     fn all_font_names(&self) -> Vec<String>;
     /// Get the font ID for a font descriptor.
     fn font_id(&self, descriptor: &Font) -> Result<FontId>;
+    /// Returns the platform's preferred name for a generic family, if available.
+    fn generic_font_family(&self, _family: GenericFontFamily) -> Option<SharedString> {
+        None
+    }
+    /// Returns the selected face for consumers that need outlines, such as SVG text.
+    /// Backends that copy or reconstruct font files should reuse the bytes across calls.
+    /// Returns `None` when the platform does not expose the font file.
+    fn font_data(&self, _font_id: FontId) -> Option<FontData> {
+        None
+    }
+    /// Selects a face covering `character` in the style of `font_id`, skipping
+    /// faces already tried. The result must be loadable through [`Self::font_data`].
+    fn fallback_font(
+        &self,
+        _font_id: FontId,
+        _character: char,
+        _excluded: &[FontId],
+    ) -> Option<FontId> {
+        None
+    }
     /// Prewarm any system font caches needed to shape text.
     fn prewarm_fonts(&self, _font_ids: &[FontId]) {}
     /// Get metrics for a font.
     fn font_metrics(&self, font_id: FontId) -> FontMetrics;
-    /// Get typographic bounds for a glyph.
+    /// Get the glyph's ink bounds in unscaled font units, with y increasing
+    /// upward from the baseline. The origin is the lower-left corner.
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>>;
     /// Get the advance width for a glyph.
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>>;
@@ -1894,14 +1978,47 @@ impl From<RenderImageParams> for AtlasKey {
     }
 }
 
+/// CPU-side information stored with a sprite atlas allocation.
+#[derive(Clone, Copy)]
+pub struct AtlasEntry {
+    /// The allocation used by the renderer.
+    pub tile: AtlasTile,
+    /// Original SVG dimensions, if supplied when the tile was built.
+    pub svg_size: Option<Size<f32>>,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
+    /// Maximum supported tile width or height, in device pixels.
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(i32::MAX)
+    }
+
     /// The builder runs with the atlas locked and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+
+    /// Cache an SVG mask together with its intrinsic dimensions. The builder must not
+    /// re-enter the atlas. Backends using the default re-read SVG dimensions on hits.
+    fn get_or_insert_svg_with(
+        &self,
+        key: RenderSvgParams,
+        build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
+    ) -> Result<Option<AtlasEntry>> {
+        let mut svg_size = None;
+        let tile = self.get_or_insert_with(key.into(), &mut || {
+            let Some(mask) = build()? else {
+                return Ok(None);
+            };
+            svg_size = Some(mask.intrinsic_size);
+            Ok(Some((mask.size, Cow::Owned(mask.bytes))))
+        })?;
+        Ok(tile.map(|tile| AtlasEntry { tile, svg_size }))
+    }
+
     fn remove(&self, key: &AtlasKey);
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
@@ -1949,7 +2066,7 @@ impl AtlasInvalidationFlag {
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
     glyphs_invalidated: AtlasInvalidationFlag,
     pub backend: Backend,
 }
@@ -1990,26 +2107,48 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        let entry =
+            self.get_or_insert_entry(
+                key,
+                || Ok(build()?.map(|(size, bytes)| (size, bytes, None))),
+            )?;
+        Ok(entry.map(|entry| entry.tile))
+    }
+
+    pub fn get_or_insert_svg_with(
+        &mut self,
+        key: RenderSvgParams,
+        build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
+    ) -> Result<Option<AtlasEntry>> {
+        self.get_or_insert_entry(key.into(), || {
+            Ok(build()?.map(|mask| (mask.size, Cow::Owned(mask.bytes), Some(mask.intrinsic_size))))
+        })
+    }
+
+    fn get_or_insert_entry<'a>(
+        &mut self,
+        key: AtlasKey,
+        build: impl FnOnce() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>, Option<Size<f32>>)>>,
+    ) -> Result<Option<AtlasEntry>> {
         match self.tiles_by_key.entry(key) {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes)) = build()? else {
+                let Some((size, bytes, svg_size)) = build()? else {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
                 let tile =
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
-                entry.insert(tile);
-                Ok(Some(tile))
+                Ok(Some(*entry.insert(AtlasEntry { tile, svg_size })))
             }
         }
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
-        if let Some(tile) = self.tiles_by_key.remove(key) {
-            self.backend.remove(tile);
+        if let Some(entry) = self.tiles_by_key.remove(key) {
+            self.backend.remove(entry.tile);
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.glyphs_invalidated.mark();
             }
@@ -2019,10 +2158,10 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
         let backend = &mut self.backend;
         let mut removed_glyph = false;
-        self.tiles_by_key.retain(|key, tile| {
+        self.tiles_by_key.retain(|key, entry| {
             if predicate(key) {
                 removed_glyph |= matches!(key, AtlasKey::Glyph(_));
-                backend.remove(*tile);
+                backend.remove(entry.tile);
                 false
             } else {
                 true
@@ -2108,6 +2247,14 @@ impl AtlasBackend for HeadlessAtlasBackend {
 }
 
 impl PlatformAtlas for HeadlessAtlas {
+    fn get_or_insert_svg_with(
+        &self,
+        key: RenderSvgParams,
+        build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
+    ) -> Result<Option<AtlasEntry>> {
+        self.state.lock().get_or_insert_svg_with(key, build)
+    }
+
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
@@ -2171,64 +2318,6 @@ impl<T> AtlasTextureList<T> {
     #[allow(dead_code)]
     pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
         self.textures.iter_mut().flatten()
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct AtlasTile {
-    /// The texture this tile belongs to.
-    pub texture_id: AtlasTextureId,
-    /// The unique ID of this tile within its texture.
-    pub tile_id: TileId,
-    /// Padding around the tile content in pixels.
-    pub padding: u32,
-    /// The bounds of this tile within the texture.
-    pub bounds: Bounds<DevicePixels>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct AtlasTextureId {
-    // We use u32 instead of usize for Metal Shader Language compatibility
-    /// The index of this texture in the atlas.
-    pub index: u32,
-    /// The kind of content stored in this texture.
-    pub kind: AtlasTextureKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(C)]
-#[cfg_attr(
-    all(
-        any(target_os = "linux", target_os = "freebsd"),
-        not(any(feature = "x11", feature = "wayland"))
-    ),
-    allow(dead_code)
-)]
-#[expect(missing_docs)]
-pub enum AtlasTextureKind {
-    Monochrome = 0,
-    Polychrome = 1,
-    Subpixel = 2,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct TileId(pub u32);
-
-impl From<etagere::AllocId> for TileId {
-    fn from(id: etagere::AllocId) -> Self {
-        Self(id.serialize())
-    }
-}
-
-impl From<TileId> for etagere::AllocId {
-    fn from(id: TileId) -> Self {
-        Self::deserialize(id.0)
     }
 }
 
@@ -2482,8 +2571,7 @@ impl PlatformInputHandler {
         let focus_id = self.focus_id;
         self.cx
             .update(|window, cx| {
-                focus_id.is_some()
-                    && window.focus == focus_id
+                focus_id.is_some_and(|id| id.is_focused(window))
                     && self.handler.accepts_text_input(window, cx)
             })
             .unwrap_or(false)
@@ -2495,11 +2583,37 @@ impl PlatformInputHandler {
     /// returns `false` regardless of the handler's preference, because the next printable key may
     /// complete a binding whose prefix already bypassed the IME.
     pub fn query_prefers_ime_for_printable_keys(&mut self) -> bool {
+        self.prefers_ime(None)
+    }
+
+    /// Like [`Self::query_prefers_ime_for_printable_keys`], but gives a complete
+    /// binding priority over the IME. The platform decides which printable keys
+    /// qualify as shortcut candidates outside composition.
+    pub fn query_prefers_ime_for_keystroke(&mut self, keystroke: &Keystroke) -> bool {
+        self.prefers_ime(Some(keystroke))
+    }
+
+    fn prefers_ime(&mut self, keystroke: Option<&Keystroke>) -> bool {
         self.cx
             .update(|window, cx| {
-                // The next printable key may complete a chord whose prefix bypassed the IME.
-                !window.has_pending_keystrokes()
-                    && self.handler.prefers_ime_for_printable_keys(window, cx)
+                if window.has_pending_keystrokes()
+                    || !self.handler.prefers_ime_for_printable_keys(window, cx)
+                {
+                    return false;
+                }
+                let Some(key) = keystroke else {
+                    return true;
+                };
+                // Focus may have moved before the next paint installed a new handler.
+                // Let normal key dispatch refresh the window once this handler is back.
+                if self.focus_id.is_some_and(|id| !id.is_focused(window)) {
+                    return false;
+                }
+                let (bindings, _) = cx
+                    .keymap
+                    .borrow()
+                    .bindings_for_input(&[key], &window.context_stack());
+                bindings.is_empty()
             })
             .unwrap_or(false)
     }
@@ -2881,8 +2995,8 @@ pub struct WindowOptions {
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
 
-    /// Icon image (X11 only)
-    pub icon: Option<Arc<image::RgbaImage>>,
+    /// Window icon in BGRA order (X11 only).
+    pub icon: Option<Arc<crate::BgraImage>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
@@ -2944,7 +3058,7 @@ pub struct WindowParams {
 
     /// An image to set as the window icon (x11 only)
     #[cfg_attr(feature = "wayland", allow(dead_code))]
-    pub icon: Option<Arc<image::RgbaImage>>,
+    pub icon: Option<Arc<crate::BgraImage>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub display_id: Option<DisplayId>,
@@ -2962,6 +3076,9 @@ pub struct WindowParams {
 }
 
 /// Represents the status of how a window should be opened.
+///
+/// The bounds use the same terms as [`crate::Window::bounds`], so bounds saved
+/// from [`crate::Window::window_bounds`] reopen the window where it was.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum WindowBounds {
     /// Indicates that the window should open in a windowed state with the given bounds.
@@ -3065,7 +3182,7 @@ pub enum WindowKind {
 
     /// A Wayland LayerShell window, used to draw overlays or backgrounds for applications such as
     /// docks, notifications or wallpapers.
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     LayerShell(layer_shell::LayerShellOptions),
 
     /// A window that appears on top of its parent window and blocks interaction with it
@@ -3482,340 +3599,6 @@ impl From<Image> for ClipboardItem {
     }
 }
 
-/// One of the editor's supported image formats (e.g. PNG, JPEG) - used when dealing with images in the clipboard
-#[derive(Clone, Copy, Debug, Eq, PartialEq, EnumIter, Hash)]
-pub enum ImageFormat {
-    // Sorted from most to least likely to be pasted into an editor,
-    // which matters when we iterate through them trying to see if
-    // clipboard content matches them.
-    /// .png
-    Png,
-    /// .jpeg or .jpg
-    Jpeg,
-    /// .webp
-    Webp,
-    /// .gif
-    Gif,
-    /// .svg
-    Svg,
-    /// .bmp
-    Bmp,
-    /// .tif or .tiff
-    Tiff,
-    /// .ico
-    Ico,
-    /// Netpbm image formats (.pbm, .ppm, .pgm).
-    Pnm,
-}
-
-impl ImageFormat {
-    /// Returns the mime type for the ImageFormat
-    pub const fn mime_type(self) -> &'static str {
-        match self {
-            ImageFormat::Png => "image/png",
-            ImageFormat::Jpeg => "image/jpeg",
-            ImageFormat::Webp => "image/webp",
-            ImageFormat::Gif => "image/gif",
-            ImageFormat::Svg => "image/svg+xml",
-            ImageFormat::Bmp => "image/bmp",
-            ImageFormat::Tiff => "image/tiff",
-            ImageFormat::Ico => "image/ico",
-            ImageFormat::Pnm => "image/x-portable-anymap",
-        }
-    }
-
-    /// Returns the file extension for this image format (without leading dot).
-    pub const fn extension(self) -> &'static str {
-        match self {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpeg => "jpg",
-            ImageFormat::Webp => "webp",
-            ImageFormat::Gif => "gif",
-            ImageFormat::Svg => "svg",
-            ImageFormat::Bmp => "bmp",
-            ImageFormat::Tiff => "tiff",
-            ImageFormat::Ico => "ico",
-            ImageFormat::Pnm => "pnm",
-        }
-    }
-
-    /// Returns the ImageFormat for the given mime type, including known aliases.
-    pub fn from_mime_type(mime_type: &str) -> Option<Self> {
-        use strum::IntoEnumIterator;
-        Self::iter()
-            .find(|format| format.mime_type() == mime_type)
-            .or_else(|| Self::from_mime_type_alias(mime_type))
-    }
-
-    /// Non-canonical mime types that some producers use in the wild.
-    /// Unlike `mime_type()` which returns the single canonical form,
-    /// these are legacy or shortened variants we still need to recognize.
-    fn from_mime_type_alias(mime_type: &str) -> Option<Self> {
-        match mime_type {
-            "image/jpg" => Some(Self::Jpeg),
-            "image/tif" => Some(Self::Tiff),
-            _ => None,
-        }
-    }
-}
-
-/// An image, with a format and certain bytes
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Image {
-    /// The image format the bytes represent (e.g. PNG)
-    pub format: ImageFormat,
-    /// The raw image bytes
-    pub bytes: Vec<u8>,
-    /// The unique ID for the image
-    pub id: u64,
-}
-
-/// Limit for a still image's decoder output and for its RGBA copy.
-pub(crate) const MAX_DECODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
-
-/// Limit for one frame of a GIF or animated WebP. Lower because every frame is kept in memory.
-pub(crate) const MAX_DECODED_ANIMATION_FRAME_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
-
-fn rgba_bytes(width: u32, height: u32) -> u64 {
-    (u64::from(width) * u64::from(height)).saturating_mul(4)
-}
-
-fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64) -> Result<()> {
-    // `image` only enforces its own limit in `ImageReader::decode`, which we don't use.
-    let (width, height) = decoder.dimensions();
-    let required_bytes = decoder.total_bytes().max(rgba_bytes(width, height));
-    if required_bytes > max_decoded_bytes {
-        anyhow::bail!(
-            "image of {width}x{height} pixels needs {required_bytes} bytes to decode, \
-             which exceeds the limit of {max_decoded_bytes} bytes"
-        );
-    }
-    Ok(())
-}
-
-pub(crate) fn decode_static_image(
-    bytes: &[u8],
-    format: image::ImageFormat,
-    max_decoded_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
-        .into_decoder()
-        .context("creating image decoder")?;
-    decode_static_image_from_decoder(decoder, max_decoded_bytes)
-}
-
-pub(crate) fn decode_static_image_from_decoder(
-    mut decoder: impl image::ImageDecoder,
-    max_decoded_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    check_decoded_size(&decoder, max_decoded_bytes)?;
-    let orientation = decoder
-        .orientation()
-        .context("reading decoder's orientation")?;
-    let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
-    image.apply_orientation(orientation);
-
-    let mut data = image.into_rgba8();
-    for pixel in data.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-
-    Ok(SmallVec::from_elem(Frame::new(data), 1))
-}
-
-fn decode_animated_frames<'a>(
-    decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
-    format_name: &str,
-    max_frame_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    check_decoded_size(&decoder, max_frame_bytes)?;
-    let mut frames = SmallVec::new();
-
-    for frame in decoder.into_frames() {
-        match frame {
-            Ok(mut frame) => {
-                // Convert from RGBA to BGRA.
-                for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                frames.push(frame);
-            }
-            // Fail the whole image instead of showing an animation with frames missing.
-            Err(image::ImageError::Limits(error)) => {
-                anyhow::bail!("{format_name} frame exceeds the limit: {error}");
-            }
-            Err(err) => {
-                log::debug!("Skipping {format_name} frame due to decode error: {err}");
-            }
-        }
-    }
-
-    if frames.is_empty() {
-        anyhow::bail!("{format_name} could not be decoded: all frames failed");
-    }
-
-    Ok(frames)
-}
-
-pub(crate) fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<SmallVec<[Frame; 1]>> {
-    use image::ImageDecoder as _;
-
-    let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
-    // A GIF frame can be larger than the canvas, and the decoder has no limits by default.
-    // It holds the frame and up to two canvases at once.
-    let (width, height) = decoder.dimensions();
-    let canvas_bytes = rgba_bytes(width, height);
-    let decoder_budget = canvas_bytes
-        .saturating_mul(2)
-        .saturating_add(max_frame_bytes);
-    let mut limits = image::Limits::no_limits();
-    limits.max_alloc = Some(decoder_budget);
-    decoder.set_limits(limits)?;
-    decode_animated_frames(decoder, "GIF", max_frame_bytes)
-}
-
-pub(crate) fn decode_webp_image(
-    bytes: &[u8],
-    max_decoded_bytes: u64,
-    max_frame_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
-
-    if decoder.has_animation() {
-        let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-        decode_animated_frames(decoder, "WebP", max_frame_bytes)
-    } else {
-        decode_static_image_from_decoder(decoder, max_decoded_bytes)
-    }
-}
-
-#[derive(Default)]
-struct ImageAssetClaims(FxHashMap<u64, usize>);
-
-impl Global for ImageAssetClaims {}
-
-impl Hash for Image {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        let Self {
-            format: _,
-            bytes: _,
-            id,
-        } = self;
-        state.write_u64(*id);
-    }
-}
-
-impl Image {
-    /// An empty image containing no data
-    pub fn empty() -> Self {
-        Self::from_bytes(ImageFormat::Png, Vec::new())
-    }
-
-    /// Create an image from a format and bytes
-    pub fn from_bytes(format: ImageFormat, bytes: Vec<u8>) -> Self {
-        Self {
-            id: hash(&bytes),
-            format,
-            bytes,
-        }
-    }
-
-    /// Get this image's ID
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// Use the GPUI `use_asset` API to make this image renderable
-    pub fn use_render_image(
-        self: Arc<Self>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Arc<RenderImage>> {
-        ImageSource::Image(self)
-            .use_data(None, window, cx)
-            .and_then(|result| result.ok())
-    }
-
-    /// Use the GPUI `get_asset` API to make this image renderable
-    pub fn get_render_image(
-        self: Arc<Self>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Arc<RenderImage>> {
-        ImageSource::Image(self)
-            .get_data(None, window, cx)
-            .and_then(|result| result.ok())
-    }
-
-    /// Use the GPUI `remove_asset` API to drop this image, if possible.
-    pub fn remove_asset(self: Arc<Self>, cx: &mut App) {
-        ImageSource::Image(self).remove_asset(cx);
-    }
-
-    /// Records a user of this image's decoded asset, so that [`Self::release_asset`] keeps
-    /// the asset cached until every claim is released.
-    pub fn claim_asset(&self, cx: &mut App) {
-        *cx.default_global::<ImageAssetClaims>()
-            .0
-            .entry(self.id)
-            .or_default() += 1;
-    }
-
-    /// Releases a claim from [`Self::claim_asset`], and removes the decoded asset once no
-    /// claims remain.
-    pub fn release_asset(self: Arc<Self>, cx: &mut App) {
-        let claims = &mut cx.default_global::<ImageAssetClaims>().0;
-        match claims.get_mut(&self.id) {
-            Some(count) if *count > 1 => *count -= 1,
-            _ => {
-                claims.remove(&self.id);
-                self.remove_asset(cx);
-            }
-        }
-    }
-
-    /// Check whether this image is present in GPUI's asset cache (loading or
-    /// loaded), without fetching it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn is_asset_cached(self: &Arc<Self>, cx: &App) -> bool {
-        ImageSource::Image(self.clone()).is_asset_cached(cx)
-    }
-
-    /// Convert the clipboard image to an `ImageData` object.
-    pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
-        let max_bytes = MAX_DECODED_IMAGE_BYTES;
-        let max_frame_bytes = MAX_DECODED_ANIMATION_FRAME_BYTES;
-        let decode_static = |format| decode_static_image(&self.bytes, format, max_bytes);
-        let frames = match self.format {
-            ImageFormat::Gif => decode_gif_image(&self.bytes, max_frame_bytes)?,
-            ImageFormat::Png => decode_static(image::ImageFormat::Png)?,
-            ImageFormat::Jpeg => decode_static(image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => decode_webp_image(&self.bytes, max_bytes, max_frame_bytes)?,
-            ImageFormat::Bmp => decode_static(image::ImageFormat::Bmp)?,
-            ImageFormat::Tiff => decode_static(image::ImageFormat::Tiff)?,
-            ImageFormat::Ico => decode_static(image::ImageFormat::Ico)?,
-            ImageFormat::Svg => {
-                return svg_renderer
-                    .render_single_frame(&self.bytes, 1.0)
-                    .map_err(Into::into);
-            }
-            ImageFormat::Pnm => decode_static(image::ImageFormat::Pnm)?,
-        };
-
-        Ok(Arc::new(RenderImage::new(frames)))
-    }
-
-    /// Get the format of the clipboard image
-    pub fn format(&self) -> ImageFormat {
-        self.format
-    }
-
-    /// Get the raw bytes of the clipboard image
-    pub fn bytes(&self) -> &[u8] {
-        self.bytes.as_slice()
-    }
-}
-
 /// A clipboard item that should be copied to the clipboard
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardString {
@@ -3876,200 +3659,6 @@ impl From<String> for ClipboardString {
             text: value,
             metadata: None,
         }
-    }
-}
-
-#[cfg(test)]
-mod image_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    fn test_image_to_image_data_applies_exif_orientation() {
-        let image = Image::from_bytes(
-            ImageFormat::Jpeg,
-            include_bytes!("../examples/image/exif-orientation-rotate-180.jpg").to_vec(),
-        );
-
-        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
-
-        assert_eq!(render_image.size(0), size(16.into(), 32.into()));
-
-        let bytes = render_image.as_bytes(0).unwrap();
-        assert_eq!(&bytes[..4], &[255, 255, 255, 255]);
-        assert_eq!(&bytes[(16 * 32 - 1) * 4..], &[0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn test_svg_image_to_image_data_converts_to_bgra() {
-        let image = Image::from_bytes(
-            ImageFormat::Svg,
-            br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">
-<rect width="1" height="1" fill="#38BDF8"/>
-</svg>"##
-                .to_vec(),
-        );
-
-        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
-        let bytes = render_image.as_bytes(0).unwrap();
-
-        for pixel in bytes.chunks_exact(4) {
-            assert_eq!(pixel, &[0xF8, 0xBD, 0x38, 0xFF]);
-        }
-    }
-
-    /// 1x1 2-frame animated WebP (frame 0: red, frame 1: blue, 100ms delay each).
-    const ANIMATED_WEBP: &[u8] = &[
-        82, 73, 70, 70, 192, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 2, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 255, 255, 255, 255, 0, 0, 65, 78, 77, 70, 72, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 2, 86, 80, 56, 32, 48, 0, 0, 0, 208,
-        1, 0, 157, 1, 42, 1, 0, 1, 0, 2, 0, 52, 37, 160, 2, 116, 186, 1, 248, 0, 3, 176, 0, 254,
-        240, 196, 11, 255, 32, 185, 97, 117, 200, 215, 255, 32, 63, 228, 7, 252, 128, 255, 248,
-        242, 0, 0, 0, 65, 78, 77, 70, 68, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0,
-        0, 86, 80, 56, 32, 44, 0, 0, 0, 148, 1, 0, 157, 1, 42, 1, 0, 1, 0, 0, 0, 52, 37, 160, 2,
-        116, 186, 0, 3, 152, 0, 254, 249, 147, 111, 255, 144, 31, 255, 144, 31, 255, 144, 31, 255,
-        32, 63, 226, 23, 123, 32, 48, 0,
-    ];
-
-    /// A GIF whose canvas has the given size and whose single frame is 1x1.
-    fn gif_with_canvas(width: u16, height: u16) -> Vec<u8> {
-        let [width_low, width_high] = width.to_le_bytes();
-        let [height_low, height_high] = height.to_le_bytes();
-        let mut bytes = b"GIF89a".to_vec();
-        // Logical screen descriptor, with a global color table of two entries.
-        bytes.extend_from_slice(&[width_low, width_high, height_low, height_high, 0x80, 0, 0]);
-        // Global color table: black and white.
-        bytes.extend_from_slice(&[0, 0, 0, 0xFF, 0xFF, 0xFF]);
-        // Image descriptor of a 1x1 frame at the origin.
-        bytes.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
-        // LZW-compressed pixel data, then the trailer.
-        bytes.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00, 0x3B]);
-        bytes
-    }
-
-    fn encode_image(image: DynamicImage, format: image::ImageFormat) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        image
-            .write_to(&mut Cursor::new(&mut bytes), format)
-            .expect("image should encode");
-        bytes
-    }
-
-    fn assert_too_large<T>(result: Result<T>) {
-        match result {
-            Err(error) => assert!(error.to_string().contains("exceeds the limit"), "{error}"),
-            Ok(_) => panic!("expected a size limit error"),
-        }
-    }
-
-    #[test]
-    fn test_static_image_over_limit_is_rejected() {
-        // 16x32 grayscale, so the RGBA copy needs 2048 bytes.
-        let bytes = include_bytes!("../examples/image/exif-orientation-rotate-180.jpg");
-
-        let frames = decode_static_image(bytes, image::ImageFormat::Jpeg, 2048)
-            .expect("image at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_static_image(bytes, image::ImageFormat::Jpeg, 2047));
-    }
-
-    #[test]
-    fn test_limit_applies_to_decoder_output() {
-        // 2x2 16-bit RGBA: the decoder's output needs 32 bytes and the RGBA copy 16.
-        let bytes = encode_image(
-            DynamicImage::ImageRgba16(image::ImageBuffer::new(2, 2)),
-            image::ImageFormat::Png,
-        );
-
-        decode_static_image(&bytes, image::ImageFormat::Png, 32)
-            .expect("image at the limit should decode");
-        assert_too_large(decode_static_image(&bytes, image::ImageFormat::Png, 31));
-    }
-
-    #[test]
-    fn test_static_webp_over_limit_is_rejected() {
-        let bytes = encode_image(
-            DynamicImage::ImageRgba8(RgbaImage::new(2, 2)),
-            image::ImageFormat::WebP,
-        );
-
-        // A still image ignores the frame limit, whatever its value.
-        let frames = decode_webp_image(&bytes, 16, 0).expect("image at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_webp_image(&bytes, 15, u64::MAX));
-    }
-
-    #[test]
-    fn test_animated_webp_over_limit_is_rejected() {
-        // The limit applies to one 1x1 frame, not to the two frames together. An animation
-        // ignores the limit for still images, whatever its value.
-        let frames =
-            decode_webp_image(ANIMATED_WEBP, 0, 4).expect("frames at the limit should decode");
-        assert_eq!(frames.len(), 2);
-        assert_too_large(decode_webp_image(ANIMATED_WEBP, u64::MAX, 3));
-    }
-
-    #[test]
-    fn test_gif_over_limit_is_rejected() {
-        let full_frame = gif_with_canvas(1, 1);
-        let frames = decode_gif_image(&full_frame, 4).expect("frame at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_gif_image(&full_frame, 3));
-
-        // The decoder composites a frame that is smaller than the canvas into a third buffer.
-        let partial_frame = gif_with_canvas(2, 2);
-        let frames =
-            decode_gif_image(&partial_frame, 16).expect("canvas at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_gif_image(&partial_frame, 15));
-    }
-
-    #[test]
-    fn test_gif_frame_larger_than_canvas_is_limited() {
-        let mut bytes = encode_image(
-            DynamicImage::ImageRgba8(RgbaImage::new(3, 3)),
-            image::ImageFormat::Gif,
-        );
-        // Shrink the canvas in the header to 1x1 and leave the 3x3 frame as it is.
-        bytes[6..10].copy_from_slice(&[1, 0, 1, 0]);
-
-        // The 1x1 canvas always fits, so the limit applies to the 36-byte frame.
-        let frames = decode_gif_image(&bytes, 36).expect("frame at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_gif_image(&bytes, 35));
-    }
-
-    #[test]
-    fn test_oversized_header_is_rejected_before_decoding() {
-        let svg_renderer = || SvgRenderer::new(Arc::new(()));
-
-        // The PNM has no pixel data and the GIF has one 1x1 frame, so only the check of the
-        // header against the real limits can produce this error.
-
-        // 12000x12000 needs 576 MB as RGBA, which is over the limit for still images.
-        let pnm = Image::from_bytes(ImageFormat::Pnm, b"P5\n12000 12000\n255\n".to_vec());
-        assert_too_large(pnm.to_image_data(svg_renderer()));
-
-        // 6000x6000 needs 144 MB, which is over the limit for animation frames.
-        let gif = Image::from_bytes(ImageFormat::Gif, gif_with_canvas(6000, 6000));
-        assert_too_large(gif.to_image_data(svg_renderer()));
-    }
-
-    #[test]
-    fn test_animated_webp_image_to_image_data_decodes_frames() {
-        let image = Image::from_bytes(ImageFormat::Webp, ANIMATED_WEBP.to_vec());
-        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
-
-        assert_eq!(render_image.frame_count(), 2);
-        assert_eq!(render_image.size(0), size(1.into(), 1.into()));
-        assert_eq!(
-            Duration::from(render_image.delay(0)),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            Duration::from(render_image.delay(1)),
-            Duration::from_millis(100)
-        );
     }
 }
 
@@ -4507,5 +4096,21 @@ mod tests {
     #[test]
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
+    }
+
+    #[test]
+    fn test_window_button_layout_parse_only_undrawn_gnome_buttons() {
+        for case in ["appmenu:", "menu:spacer", "icon:appmenu"] {
+            let layout = WindowButtonLayout::parse(case).unwrap();
+            assert_eq!(layout.left, [None, None, None], "{case}");
+            assert_eq!(layout.right, [None, None, None], "{case}");
+        }
+    }
+
+    #[test]
+    fn test_window_button_layout_parse_undrawn_left_with_drawn_right() {
+        let layout = WindowButtonLayout::parse("appmenu:close").unwrap();
+        assert_eq!(layout.left, [None, None, None]);
+        assert_eq!(layout.right, [Some(WindowButton::Close), None, None]);
     }
 }

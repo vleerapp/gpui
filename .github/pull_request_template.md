@@ -9,12 +9,20 @@ For public API changes, link the prior discussion and describe the impact on app
 
 ## Testing
 
-Manually test your changes; report results, mention platforms and display backends if relevant.
+Manually test your changes and report the results.
 How can reviewers test this easily? Include the example or application used, setup, and steps.
-List automated tests run and any testing gaps.
+
+- Tested on: platforms and display backends you ran it on.
+- Not tested on: affected platforms and backends you didn't run it on, and why.
+- Automated tests run:
+- Not covered by a test:
+- Failures that also occur on an unmodified `main`, if any:
 
 ## Self-review
 
+Leave an item unticked and say why rather than ticking it anyway.
+
 - [ ] I've reviewed my diff for quality, security, reliability, and performance.
 - [ ] Tests cover the new or changed behavior.
-- [ ] `RELEASE_NOTES.md` has an entry for changes applications could notice, or none is needed.
+- [ ] I've added a fragment under `release_notes/` for changes applications could notice, or none is needed.
+- [ ] The fragment includes migration steps for nontrivial upgrades, or none are needed.

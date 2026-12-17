@@ -1,0 +1,1 @@
+gpui: `Styled::blur` and `Styled::backdrop_blur` (with `filter`, `backdrop_filter`, `Window::with_filter_layer` and `Window::paint_backdrop_filter`) blur an element and its children, or the content behind it, on the Metal, Direct3D 11 and wgpu renderers.

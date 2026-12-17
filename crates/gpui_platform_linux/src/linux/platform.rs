@@ -29,14 +29,13 @@ use crate::linux::{
     select_backend,
 };
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
+    ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
+    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{Pixels, Point, px};
+use gpui::{BackgroundExecutor, Pixels, Point, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -58,9 +57,6 @@ pub(crate) struct PlatformHandlers {
     pub(crate) open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     pub(crate) quit: Option<Box<dyn FnMut() -> bool>>,
     pub(crate) reopen: Option<Box<dyn FnMut()>>,
-    pub(crate) app_menu_action: Option<Box<dyn FnMut(&dyn Action)>>,
-    pub(crate) will_open_app_menu: Option<Box<dyn FnMut()>>,
-    pub(crate) validate_app_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     pub(crate) keyboard_layout_change: Option<Box<dyn FnMut()>>,
     pub(crate) text_scale_factor_change: Option<Box<dyn FnMut()>>,
     pub(crate) system_sleep: Option<Box<dyn FnMut()>>,
@@ -81,17 +77,20 @@ pub(crate) enum SystemPowerEvent {
     ModeChanged(PowerMode),
 }
 
+pub(crate) type LinuxTextSystem = cfg_select! {
+    any(feature = "wayland", feature = "x11") => crate::linux::CosmicTextSystem,
+    _ => gpui::NoopTextSystem,
+};
+
 pub(crate) struct LinuxCommon {
-    pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
-    pub(crate) text_system: Arc<dyn PlatformTextSystem>,
+    pub(crate) text_system: Arc<LinuxTextSystem>,
     pub(crate) appearance: WindowAppearance,
     pub(crate) auto_hide_scrollbars: bool,
     pub(crate) button_layout: WindowButtonLayout,
     pub(crate) text_scale_factor: f32,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
-    pub(crate) menus: Vec<OwnedMenu>,
     app_name: Option<String>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
     #[cfg_attr(
@@ -113,7 +112,7 @@ pub(crate) struct LinuxCommon {
 }
 
 impl LinuxCommon {
-    pub fn new(
+    pub(crate) fn new(
         signal: LoopSignal,
     ) -> (
         Self,
@@ -123,20 +122,19 @@ impl LinuxCommon {
         let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
         let (power_sender, power_receiver) = calloop::channel::channel();
 
-        #[cfg(any(feature = "wayland", feature = "x11"))]
-        let text_system = Arc::new(crate::linux::CosmicTextSystem::new("IBM Plex Sans"));
-        #[cfg(not(any(feature = "wayland", feature = "x11")))]
-        let text_system = Arc::new(gpui::NoopTextSystem::new());
+        let text_system = Arc::new(cfg_select! {
+            any(feature = "wayland", feature = "x11") => LinuxTextSystem::new("IBM Plex Sans"),
+            _ => LinuxTextSystem::new(),
+        });
 
         let callbacks = PlatformHandlers::default();
 
         let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
 
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
 
         let common = LinuxCommon {
-            background_executor,
-            foreground_executor: ForegroundExecutor::new(dispatcher),
+            foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
             auto_hide_scrollbars: false,
@@ -144,7 +142,6 @@ impl LinuxCommon {
             text_scale_factor: 1.0,
             callbacks,
             signal,
-            menus: Vec::new(),
             app_name: None,
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
             ),
@@ -164,7 +161,8 @@ impl LinuxCommon {
         #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
         if self.power_event_listener.is_none() {
             let power_sender = self.power_sender.clone();
-            self.power_event_listener = Some(self.background_executor.spawn(async move {
+            let executor = self.foreground_executor.background_executor();
+            self.power_event_listener = Some(executor.spawn(async move {
                 if let Err(error) = listen_for_system_power_events(power_sender).await {
                     log::debug!("failed to listen for system sleep/wake events: {error:?}");
                 }
@@ -289,6 +287,7 @@ pub(crate) struct LinuxPlatform {
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
     connection: RefCell<DisplayConnection>,
+    clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
     /// The mode to start in, applied when `run` starts. Windowed in the process's own
     /// environment when unset.
@@ -334,6 +333,7 @@ impl LinuxPlatform {
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
             connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
             startup_environment: RefCell::new(Some(startup)),
@@ -568,10 +568,6 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.with_common(|common| common.background_executor.clone())
-    }
-
     fn foreground_executor(&self) -> ForegroundExecutor {
         self.with_common(|common| common.foreground_executor.clone())
     }
@@ -584,18 +580,8 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().keyboard_layout()
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(gpui::DummyKeyboardMapper)
-    }
-
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| common.callbacks.keyboard_layout_change = Some(callback));
-    }
-
-    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn thermal_state(&self) -> ThermalState {
-        ThermalState::Nominal
     }
 
     fn power_mode(&self) -> PowerMode {
@@ -608,7 +594,8 @@ impl Platform for LinuxPlatform {
             #[cfg(any(feature = "wayland", feature = "x11"))]
             if common.power_mode_listener.is_none() {
                 let sender = common.power_sender.clone();
-                common.power_mode_listener = Some(common.background_executor.spawn(async move {
+                let executor = common.foreground_executor.background_executor();
+                common.power_mode_listener = Some(executor.spawn(async move {
                     let result = async {
                         let connection = ashpd::zbus::Connection::system().await?;
                         crate::linux::power::monitor_power_mode(&connection, |mode| {
@@ -635,7 +622,7 @@ impl Platform for LinuxPlatform {
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
-        let executor = self.background_executor();
+        let executor = self.foreground_executor().background_executor();
         let (guard_tx, guard_rx) = oneshot::channel();
         executor
             .spawn({
@@ -754,14 +741,6 @@ impl Platform for LinuxPlatform {
         log::info!("hide is not implemented on Linux, ignoring the call")
     }
 
-    fn hide_other_apps(&self) {
-        log::info!("hide_other_apps is not implemented on Linux, ignoring the call")
-    }
-
-    fn unhide_other_apps(&self) {
-        log::info!("unhide_other_apps is not implemented on Linux, ignoring the call")
-    }
-
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         self.connection.borrow().primary_display()
     }
@@ -772,18 +751,6 @@ impl Platform for LinuxPlatform {
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| common.callbacks.displays_changed = Some(callback));
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn is_screen_capture_supported(&self) -> bool {
-        self.connection.borrow().is_screen_capture_supported()
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<Result<Vec<Rc<dyn gpui::ScreenCaptureSource>>>> {
-        self.connection.borrow().screen_capture_sources()
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -940,11 +907,6 @@ impl Platform for LinuxPlatform {
         done_rx
     }
 
-    fn can_select_mixed_files_and_dirs(&self) -> bool {
-        // org.freedesktop.portal.FileChooser only supports "pick files" and "pick directories".
-        false
-    }
-
     fn reveal_path(&self, path: &Path) {
         self.connection.borrow().reveal_path(path.to_owned());
     }
@@ -952,7 +914,8 @@ impl Platform for LinuxPlatform {
     fn open_with_system(&self, path: &Path) {
         let path = path.to_owned();
         let environment = self.connection.borrow().graphical_environment();
-        self.background_executor()
+        self.foreground_executor()
+            .background_executor()
             .spawn(async move {
                 let mut command = new_std_command("xdg-open");
                 command.arg(path);
@@ -1001,7 +964,7 @@ impl Platform for LinuxPlatform {
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         self.with_common(|common| {
             common.system_notifications.show(
-                &common.background_executor,
+                &common.foreground_executor.background_executor(),
                 common.app_name.as_deref(),
                 notification,
             )
@@ -1023,42 +986,10 @@ impl Platform for LinuxPlatform {
         });
     }
 
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
-        self.with_common(|common| {
-            common.callbacks.app_menu_action = Some(callback);
-        });
-    }
-
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        self.with_common(|common| {
-            common.callbacks.will_open_app_menu = Some(callback);
-        });
-    }
-
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        self.with_common(|common| {
-            common.callbacks.validate_app_menu_command = Some(callback);
-        });
-    }
-
     fn app_path(&self) -> Result<PathBuf> {
         // get the path of the executable of the current process
         let app_path = env::current_exe()?;
         Ok(app_path)
-    }
-
-    fn set_menus(&self, menus: Vec<Menu>, _keymap: &Keymap) {
-        self.with_common(|common| {
-            common.menus = menus.into_iter().map(|menu| menu.owned()).collect();
-        })
-    }
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        self.with_common(|common| Some(common.menus.clone()))
-    }
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {
-        // todo(linux)
     }
 
     fn path_for_auxiliary_executable(&self, _name: &str) -> Result<PathBuf> {
@@ -1087,7 +1018,8 @@ impl Platform for LinuxPlatform {
         let url = url.to_string();
         let username = username.to_string();
         let password = password.to_vec();
-        self.background_executor().spawn(async move {
+        let executor = self.foreground_executor().background_executor();
+        executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
             keyring
@@ -1104,7 +1036,8 @@ impl Platform for LinuxPlatform {
 
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let url = url.to_string();
-        self.background_executor().spawn(async move {
+        let executor = self.foreground_executor().background_executor();
+        executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
@@ -1132,7 +1065,8 @@ impl Platform for LinuxPlatform {
 
     fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
         let url = url.to_string();
-        self.background_executor().spawn(async move {
+        let executor = self.foreground_executor().background_executor();
+        executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
@@ -1177,12 +1111,24 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().write_to_clipboard(item)
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.clipboard_image_preferences.replace(preferences);
+        #[cfg(feature = "wayland")]
+        if let DisplayConnection::Wayland(connection) = &*self.connection.borrow() {
+            connection.invalidate_clipboard_reads();
+        }
+    }
+
     fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.connection.borrow().read_from_primary()
+        self.connection
+            .borrow()
+            .read_from_primary(&self.clipboard_image_preferences.borrow())
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.connection.borrow().read_from_clipboard()
+        self.connection
+            .borrow()
+            .read_from_clipboard(&self.clipboard_image_preferences.borrow())
     }
 
     fn add_recent_document(&self, _path: &Path) {}
@@ -1599,7 +1545,7 @@ pub(super) fn keystroke_from_xkb(
  * <https://developer.mozilla.org/en-US/docs/Web/API/UI_Events/Keyboard_event_key_values#dead_keycodes_for_linux>
  */
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
+pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
     match keysym {
         Keysym::dead_grave => Some("`".to_owned()),
         Keysym::dead_acute => Some("´".to_owned()),

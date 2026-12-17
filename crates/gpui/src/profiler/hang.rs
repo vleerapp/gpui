@@ -1019,6 +1019,9 @@ mod tests {
                 assert!(matches!(second, Ok(Err(HangMonitorError::AlreadyStarted))));
             }
         });
+
+        // Teardown flushes the first monitor, which wakes the scheduler from its OS thread.
+        cx.executor().allow_parking();
     }
 
     #[test]
@@ -1613,7 +1616,7 @@ mod tests {
     fn detects_randomly_placed_foreground_hangs(mut rng: StdRng, cx: &mut TestAppContext) {
         let clock = test_clock(cx);
         let (journal, _journal_guard) =
-            install_test_foreground_journal(1024, 16, cx.executor().scheduler_executor());
+            install_test_foreground_journal(1024, 16, cx.executor().into());
         let mut detector = HangDetector::new(journal, HANG_THRESHOLD, FRAME_BUDGET);
 
         let controls = HangControls {
@@ -1708,7 +1711,7 @@ mod tests {
     fn slow_views_are_journaled_with_their_own_time(cx: &mut TestAppContext) {
         let clock = test_clock(cx);
         let (journal, _journal_guard) =
-            install_test_foreground_journal(1024, 16, cx.executor().scheduler_executor());
+            install_test_foreground_journal(1024, 16, cx.executor().into());
         let mut collector = journal.collector();
         let (_view, cx) = cx.add_window_view(|_, cx| SlowParent {
             clock: clock.clone(),

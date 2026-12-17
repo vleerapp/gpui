@@ -15,15 +15,15 @@ use windows::{
     core::*,
 };
 
-use crate::logical_point;
+use crate::util::logical_point;
 use gpui::{
     Bounds, DevicePixels, DisplayId, Pixels, PlatformDisplay, point, refresh_interval_from_hz, size,
 };
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WindowsDisplay {
-    pub handle: HMONITOR,
-    pub display_id: DisplayId,
+    pub(crate) handle: HMONITOR,
+    display_id: DisplayId,
     scale_factor: f32,
     bounds: Bounds<Pixels>,
     visible_bounds: Bounds<Pixels>,
@@ -80,7 +80,7 @@ impl WindowsDisplay {
         DisplayId::new(monitor.0 as u64)
     }
 
-    pub fn primary_monitor() -> Option<Self> {
+    pub(crate) fn primary_monitor() -> Option<Self> {
         // https://devblogs.microsoft.com/oldnewthing/20070809-00/?p=25643
         const POINT_ZERO: POINT = POINT { x: 0, y: 0 };
         let monitor = unsafe { MonitorFromPoint(POINT_ZERO, MONITOR_DEFAULTTOPRIMARY) };
@@ -105,7 +105,7 @@ impl WindowsDisplay {
     }
 
     /// Check if the center point of given bounds is inside this monitor
-    pub fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
+    pub(crate) fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
         let center = bounds.center();
         let center = POINT {
             x: (center.x.as_f32() * self.scale_factor) as i32,
@@ -122,7 +122,7 @@ impl WindowsDisplay {
         }
     }
 
-    pub fn displays() -> Vec<Rc<dyn PlatformDisplay>> {
+    pub(crate) fn displays() -> Vec<Rc<dyn PlatformDisplay>> {
         available_monitors()
             .into_iter()
             .filter_map(|handle| {
@@ -134,7 +134,7 @@ impl WindowsDisplay {
             .collect()
     }
 
-    pub fn physical_bounds(&self) -> Bounds<DevicePixels> {
+    pub(crate) fn physical_bounds(&self) -> Bounds<DevicePixels> {
         self.physical_bounds
     }
 }
@@ -189,7 +189,7 @@ fn refresh_interval_for_device(device_name: &[u16; 32]) -> Option<std::time::Dur
     refresh_interval_from_hz(f64::from(mode.dmDisplayFrequency))
 }
 
-fn available_monitors() -> SmallVec<[HMONITOR; 4]> {
+pub(crate) fn available_monitors() -> SmallVec<[HMONITOR; 4]> {
     let mut monitors: SmallVec<[HMONITOR; 4]> = SmallVec::new();
     unsafe {
         EnumDisplayMonitors(
@@ -215,7 +215,7 @@ unsafe extern "system" fn monitor_enum_proc(
     BOOL(1)
 }
 
-fn get_monitor_info(hmonitor: HMONITOR) -> anyhow::Result<MONITORINFOEXW> {
+pub(crate) fn get_monitor_info(hmonitor: HMONITOR) -> anyhow::Result<MONITORINFOEXW> {
     let mut monitor_info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
     monitor_info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     let status = unsafe {
@@ -239,7 +239,7 @@ fn generate_uuid(device_name: &[u16]) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, &name)
 }
 
-fn get_scale_factor_for_monitor(monitor: HMONITOR) -> Result<f32> {
+pub(crate) fn get_scale_factor_for_monitor(monitor: HMONITOR) -> Result<f32> {
     let mut dpi_x = 0;
     let mut dpi_y = 0;
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }?;

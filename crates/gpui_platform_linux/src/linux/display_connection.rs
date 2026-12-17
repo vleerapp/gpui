@@ -1,8 +1,8 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, ClipboardItem, CursorStyle, GraphicalEnvironment, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformWindow, WindowParams, WindowingModes,
+    AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle, GraphicalEnvironment,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformWindow, WindowParams, WindowingModes,
 };
 
 #[cfg(feature = "wayland")]
@@ -182,12 +182,18 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.write_to_clipboard(item), headless => ())
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<ClipboardItem> {
-        dispatch!(self, connection => connection.read_from_primary(), headless => None)
+    pub(crate) fn read_from_primary(
+        &self,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        dispatch!(self, connection => connection.read_from_primary(preferences), headless => None)
     }
 
-    pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        dispatch!(self, connection => connection.read_from_clipboard(), headless => None)
+    pub(crate) fn read_from_clipboard(
+        &self,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        dispatch!(self, connection => connection.read_from_clipboard(preferences), headless => None)
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -199,24 +205,5 @@ impl DisplayConnection {
             connection => Box::pin(connection.window_identifier()),
             headless => Box::pin(std::future::ready(None))
         )
-    }
-
-    #[cfg(feature = "screen-capture")]
-    pub(crate) fn is_screen_capture_supported(&self) -> bool {
-        dispatch!(self, connection => connection.is_screen_capture_supported(), headless => false)
-    }
-
-    #[cfg(feature = "screen-capture")]
-    pub(crate) fn screen_capture_sources(
-        &self,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<Rc<dyn gpui::ScreenCaptureSource>>>>
-    {
-        dispatch!(self, connection => connection.screen_capture_sources(), headless => {
-            let (sender, receiver) = futures::channel::oneshot::channel();
-            sender
-                .send(Err(anyhow::anyhow!("Headless mode does not support screen capture.")))
-                .ok();
-            receiver
-        })
     }
 }

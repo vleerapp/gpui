@@ -1,0 +1,1 @@
+gpui: Update `rand` from 0.9 to 0.10. The `StdRng` that `#[gpui::test]` and `#[gpui::bench]` pass to tests and benchmarks comes from `rand` 0.10, so applications must depend on `rand` 0.10 and import `rand::RngExt` for methods such as `random_range`.
